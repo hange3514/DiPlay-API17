@@ -64,7 +64,7 @@ final class CompatibilityTools {
         "failureCount", "retryCount", "retryInMs", "sessionCount", "appleDevicesPresent", "connectAttempt", "installedCode",
         "payloadBytes", "transferBytes", "listenerPort", "tcpSynToPort", "startFlushedAgoMs", "firstNcmBulkOutAcceptedAgoMs", "ncmNetworkReadyAgoMs", "tcpSynBaseline", "tcpSynCurrent", "lastTcpSynAgeMs", "lastIpv4TcpSynAgeMs", "lastRxMdnsServiceAgeMs", "lastRxMdnsServiceMask", "lastRxMdnsServiceQueryMask", "lastRxMdnsServiceResponseMask",
         "ipVersion", "ipProtocol", "tcpSourcePort", "tcpDestinationPort", "tcpFlags", "frameBytes",
-        "deviceVid", "devicePid", "deviceClass", "deviceSubclass", "deviceProtocol", "usbInterfaceCount", "appleDevicesPresent", "usbSpeedMbps", "usbConfiguration", "oemFrameLength", "oemHeader0", "oemHeader1", "requestedFps", "usbStartupProfile", "vpnWaitMs", "beforeServiceMs", "totalMs", "uptimeMs", "ageMs", "mtu", "localPort", "usb_discovery", "usb_permission", "descriptors", "usb_reenumeration", "configuration_takeover", "usbmux_open", "ncm_open", "usbmux_handshake", "lockdown_pairing", "carkit_tls", "iap2_setup", "mfi_identity", "vpn_bridge", "airplay_listener", "iap2_auth_and_phone_start", "mfi_authentication", "phone_availability", "phone_projection_start", "first_video", "video_ready"
+        "deviceVid", "devicePid", "deviceClass", "deviceSubclass", "deviceProtocol", "usbInterfaceCount", "appleDevicesPresent", "usbSpeedMbps", "usbConfiguration", "oemFrameLength", "oemHeader0", "oemHeader1", "width", "height", "requestedFps", "usbStartupProfile", "vpnWaitMs", "beforeServiceMs", "totalMs", "uptimeMs", "ageMs", "mtu", "localPort", "usb_discovery", "usb_permission", "descriptors", "usb_reenumeration", "configuration_takeover", "usbmux_open", "ncm_open", "usbmux_handshake", "lockdown_pairing", "carkit_tls", "iap2_setup", "mfi_identity", "vpn_bridge", "airplay_listener", "iap2_auth_and_phone_start", "mfi_authentication", "phone_availability", "phone_projection_start", "first_video", "video_ready"
     );
     private static final Set<String> BOOLEAN_FIELDS = set(
         "connected", "videoReady", "surfaceValid", "granted", "success", "muted",
@@ -722,7 +722,7 @@ final class CompatibilityTools {
     }
 
     private static boolean isHighValueDiagnostic(String type) {
-        return "VIDEO_CALIBRATION_SAMPLE".equals(type) || "VIDEO_CALIBRATION_RESULT".equals(type) ||
+        return "VIDEO_CONFIG".equals(type) || "VIDEO_CALIBRATION_SAMPLE".equals(type) || "VIDEO_CALIBRATION_RESULT".equals(type) ||
             "WHEEL_KEY".equals(type) || "WHEEL_CONTROL".equals(type) || "USB_DEVICE".equals(type) ||
             "APP_STARTUP".equals(type) || "USB_DEFAULT_HANDLER".equals(type) ||
             "USB_PERMISSION_REQUEST".equals(type) || "USB_PERMISSION_RESULT".equals(type) || "USB_PERMISSION_WAIT".equals(type) ||

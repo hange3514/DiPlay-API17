@@ -48,10 +48,11 @@ class ProjectionTouchStateTest {
 
     @Test fun androidSequencePreservesBothSlotsThroughTheLastWireRelease() {
         val reports = mutableListOf<ByteArray>()
+        val projection = ProjectionConfig.fromDisplaySize(1280, 720)
         val input = ProjectionTouchInput { action, contacts, newId, _ ->
             state.dispatch(7, action, contacts, newId) { report ->
                 reports.add(AirPlayHid.touchReport(report.map {
-                    it.copy(x = it.x * ProjectionConfig.WIDTH, y = it.y * ProjectionConfig.HEIGHT)
+                    it.copy(x = it.x * projection.width, y = it.y * projection.height)
                 }))
             }
         }
@@ -70,7 +71,7 @@ class ProjectionTouchStateTest {
             reports.map { it[1].toInt() to it[7].toInt() })
         assertEquals(1, reports.last()[6].toInt())
         val lastX = (reports.last()[8].toInt() and 0xff) or ((reports.last()[9].toInt() and 0xff) shl 8)
-        assertEquals(896, lastX)
+        assertEquals(1120, lastX)
         assertEquals(0, state.activeCount)
     }
 }

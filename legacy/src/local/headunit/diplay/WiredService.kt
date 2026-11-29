@@ -65,6 +65,7 @@ class WiredService:Service() {
   @JvmStatic fun currentConnectionId():String=live?.let{if(!it.closed)it.connectionId else ""}.orEmpty()
   @JvmStatic fun renderedVideoFrames():Long=live?.sink?.renderedVideoFrames?:0L
   @JvmStatic fun currentFps():Int=live?.selectedFps?:0
+  @JvmStatic fun currentProjectionConfig():ProjectionConfig?=live?.takeIf{it.started&&!it.closed&&!it.failed.get()}?.projectionConfig
   @JvmStatic fun beginVideoCalibration(id:String):Boolean=live?.startCalibration(id)==true
   @JvmStatic fun finishVideoCalibration(id:String):VideoCalibration.Sample?=live?.finishCalibration(id)
   @JvmStatic fun cancelVideoCalibration(id:String){live?.cancelCalibration(id)}
@@ -212,6 +213,7 @@ class WiredService:Service() {
  private val startup=ConnectionTimings(bornAt)
  private var requestStartedAt=bornAt
  @Volatile private var selectedFps=PlaybackOptions.DEFAULT_FPS
+ @Volatile private var projectionConfig=ProjectionConfig.FALLBACK
  private var usbProfile=0
  private var usbBatchId=""
  private var vpnWaitMs=0L
@@ -462,7 +464,17 @@ class WiredService:Service() {
   }catch(_:Exception){}
  }
  override fun onStartCommand(i:Intent?,flags:Int,id:Int):Int {
-  if(started)return START_NOT_STICKY;usbBatchId=i?.getStringExtra("usb_batch_id").orEmpty().take(80);usbProfile=if(usbBatchId.isEmpty())UsbStartupProfile.DEFAULT else UsbStartupProfile.valid(i?.getIntExtra("usb_startup_profile",0)?:0);requestStartedAt=(i?.getLongExtra("request_started_at",bornAt)?:bornAt).takeIf{it in 1..bornAt}?:bornAt;vpnWaitMs=(i?.getLongExtra("vpn_wait_ms",0)?:0).coerceIn(0,(bornAt-requestStartedAt).coerceAtLeast(0));connectionId=i?.getStringExtra("connection_id").orEmpty();if(cleanupCount.get()>0||connectingWorkers.get()>0||MediaWorkers.busy()){note("FAILED","上一轮连接正在释放，请稍后重试");shutdown();return START_NOT_STICKY};started=true;CrashEvidence.begin(this,connectionId);val benchmarkFps=i?.getIntExtra(EXTRA_BENCHMARK_FPS,0)?:0;selectedFps=if(benchmarkFps==0)PlaybackOptions.read(this) else PlaybackOptions.normalize(benchmarkFps);log("VIDEO_CONFIG","requestedFps=$selectedFps width=${ProjectionConfig.WIDTH} height=${ProjectionConfig.HEIGHT}");log("CONNECT_BUILD",runCatching{packageManager.getPackageInfo(packageName,0).versionName}.getOrDefault("unknown"));note("CONNECT_START","正在建立CarPlay连接");log("CONNECTION_PREWARM","at=service_start identityReady=${ConnectionPrewarm.identityReady()} nativeReady=${ConnectionPrewarm.nativeReady()} nativeStatus=${ConnectionPrewarm.nativePrewarmStatus()} mfiReady=${VerifiedMfiCache.ready()}")
+  if(started)return START_NOT_STICKY;usbBatchId=i?.getStringExtra("usb_batch_id").orEmpty().take(80);usbProfile=if(usbBatchId.isEmpty())UsbStartupProfile.DEFAULT else UsbStartupProfile.valid(i?.getIntExtra("usb_startup_profile",0)?:0);requestStartedAt=(i?.getLongExtra("request_started_at",bornAt)?:bornAt).takeIf{it in 1..bornAt}?:bornAt;vpnWaitMs=(i?.getLongExtra("vpn_wait_ms",0)?:0).coerceIn(0,(bornAt-requestStartedAt).coerceAtLeast(0));connectionId=i?.getStringExtra("connection_id").orEmpty();if(cleanupCount.get()>0||connectingWorkers.get()>0||MediaWorkers.busy()){note("FAILED","上一轮连接正在释放，请稍后重试");shutdown();return START_NOT_STICKY}
+  projectionConfig=ProjectionConfig.fromStartIntent(this,i)
+  started=true
+  CrashEvidence.begin(this,connectionId)
+  val benchmarkFps=i?.getIntExtra(EXTRA_BENCHMARK_FPS,0)?:0
+  selectedFps=if(benchmarkFps==0)PlaybackOptions.read(this) else PlaybackOptions.normalize(benchmarkFps)
+  runCatching{MainActivity.record(this,"VIDEO_CONFIG",JSONObject()
+   .put("width",projectionConfig.width).put("height",projectionConfig.height)
+   .put("requestedFps",selectedFps).put("connection",connectionId)
+   .put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}
+  log("CONNECT_BUILD",runCatching{packageManager.getPackageInfo(packageName,0).versionName}.getOrDefault("unknown"));note("CONNECT_START","正在建立CarPlay连接");log("CONNECTION_PREWARM","at=service_start identityReady=${ConnectionPrewarm.identityReady()} nativeReady=${ConnectionPrewarm.nativeReady()} nativeStatus=${ConnectionPrewarm.nativePrewarmStatus()} mfiReady=${VerifiedMfiCache.ready()}")
   watchdog.schedule({if(!closed&&!videoReady&&sink?.receivedVideo!=true)fail(IOException("startup timeout"),"startup_watchdog")},180,TimeUnit.SECONDS)
   val notification=Notification.Builder(this).setSmallIcon(android.R.drawable.stat_sys_upload).setContentTitle("DiPlay CarPlay").setContentText("正在连接，可在应用内停止").build();startForeground(1702,notification)
   try{work.execute{synchronized(resourceLock){if(closed)return@execute;connectingWorkers.incrementAndGet()};try{connect()}catch(e:Throwable){fail(e,"connect_worker")}finally{connectingWorkers.decrementAndGet()}}}catch(e:Throwable){fail(e)};return START_NOT_STICKY
@@ -750,9 +762,9 @@ class WiredService:Service() {
   phase("mfi_identity");val auth=VerifiedMfiCache.get(this){log("MFI","challenge signed bytes=$it")}
   val identity=store.identity()
   // API17 has no per-app VPN routing. Only the USB link-local /64 is routed; no default/DNS routes.
-  phase("airplay_listener");val configAir=AirPlayConfig("DiPlay API17",macText,macText,"320.20",AirPlayDisplayConfig(ProjectionConfig.WIDTH,ProjectionConfig.HEIGHT,fps=selectedFps),microphone=true)
+  phase("airplay_listener");val configAir=AirPlayConfig("DiPlay API17",macText,macText,"320.20",AirPlayDisplayConfig(projectionConfig.width,projectionConfig.height,fps=selectedFps),microphone=true)
   val preferredDecoder=if(Build.VERSION.SDK_INT==17&&"freescale".equals(Build.MANUFACTURER,true)&&"mx9a0".equals(Build.MODEL,true))mx9a0AvcDecoder else null
-  val renderer=LegacyMedia(null,ProjectionConfig.WIDTH,ProjectionConfig.HEIGHT,preferredDecoder,{log("MEDIA",it);if(it=="video_rendered_frames=1")onFirstVideoFrame()});renderer.onVideoFailure={fail(IOException("video decode failure",it),"video_decoder")};renderer.routing=AudioRouting(this,renderer);own(renderer,"media");synchronized(Companion){sink=renderer;renderer.setSurface(surface)}
+  val renderer=LegacyMedia(null,projectionConfig.width,projectionConfig.height,preferredDecoder,{log("MEDIA",it);if(it=="video_rendered_frames=1")onFirstVideoFrame()});renderer.onVideoFailure={fail(IOException("video decode failure",it),"video_decoder")};renderer.routing=AudioRouting(this,renderer);own(renderer,"media");synchronized(Companion){sink=renderer;renderer.setSurface(surface)}
   val media=CarPlayMediaEngine(renderer,true);val pairings=store.pairings()
   val srv=LegacySockets.tcp(InetAddress.getByName("fe80::2"),AIRPLAY_CONTROL_PORT);own(Closeable{srv.close()},"airplay_listener");server=srv;log("NETWORK_LISTENER","service=airplay_control family=ipv6 localPort=${srv.localPort} backend=${if(LegacySockets.isUserlandActive())"lwip" else "android"}")
   Thread({try{while(!closed){val socket=srv.accept();airplayTcpAccepted.set(true);log("AIRPLAY_ACCEPT","control TCP accepted");if(!videoReady){phase("airplay_handshake");note("AIRPLAY_HANDSHAKE","投屏通道已连通，正在建立音视频会话")};try{socket.tcpNoDelay=true;socket.keepAlive=true;if(closed){socket.close();break};if(sessions.size>=4){socket.close();continue};val s=AirPlaySession(socket,configAir,identity,pairings,auth,listener,media);val accepted=synchronized(resourceLock){if(closed)false else{sessions.add(s);s.start();true}};if(!accepted)s.close()}catch(e:Throwable){runCatching{socket.close()};throw e}}}catch(e:Throwable){if(!closed)fail(e,"airplay_accept")}},"legacy-airplay").start()

@@ -4,15 +4,16 @@ import org.junit.Test
 class ConnectionOptionsTest {
  @Test fun selectedRateIsActuallyAdvertisedToPhone(){
   for(fps in PlaybackOptions.rates()){
-   val config=com.shilapi.xcertplay.airplay.AirPlayConfig("test","02:00:00:00:00:01","02:00:00:00:00:01","320.20",com.shilapi.xcertplay.airplay.AirPlayDisplayConfig(ProjectionConfig.WIDTH,ProjectionConfig.HEIGHT,fps=fps))
+   val projection=ProjectionConfig.fromDisplaySize(1280,720)
+   val config=com.shilapi.xcertplay.airplay.AirPlayConfig("test","02:00:00:00:00:01","02:00:00:00:00:01","320.20",com.shilapi.xcertplay.airplay.AirPlayDisplayConfig(projection.width,projection.height,fps=fps))
    val info=com.shilapi.xcertplay.airplay.AirPlayInfoPlist.build(config)
    val display=(info["displays"] as List<*>).first() as Map<*,*>
    assertEquals(fps,display["maxFPS"])
-   assertEquals(1024,display["widthPixels"])
-   assertEquals(600,display["heightPixels"])
+   assertEquals(1280,display["widthPixels"])
+   assertEquals(720,display["heightPixels"])
    val area=(display["viewAreas"] as List<*>).single() as Map<*,*>
-   assertEquals(1024,area["widthPixels"])
-   assertEquals(600,area["heightPixels"])
+   assertEquals(1280,area["widthPixels"])
+   assertEquals(720,area["heightPixels"])
   }
  }
 
