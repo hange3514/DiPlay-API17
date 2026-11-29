@@ -20,6 +20,13 @@
 | **有线 CarPlay 0.44.52** | [**下载有线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/v0.44.52/DiPlay_API17_0.44.52.apk) | USB 数据线连接 iPhone，支持最高 60 FPS 配置与双指触控转发。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.52) |
 | **无线 CarPlay 0.1.117** | [**下载无线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.117/DiPlay_API17_0.1.117-auto-evidence.apk) | 实车使用绿联 CM591（`10D7:B012`），iPhone 自动加入车机的 Wi-Fi Direct 局域网。默认 20 FPS，可调至 60 FPS。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.117) |
 
+### 原生分辨率测试版
+
+- **有线 0.44.63** 随车机屏幕自动设置投屏、解码、显示和触控尺寸，并区分画面解码失败和等待首帧超时。[下载 APK 与测试说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.63-native-resolution-test)
+- **无线 0.1.129** 使用同样的屏幕适配逻辑，延续 Wi-Fi Direct 自动选路。[下载 APK 与测试说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.129-native-resolution-test)
+
+两个版本合计通过 75 项针对性回归测试。4K 的协议声明和触控坐标计算已验证，实际解码和显示效果待实车确认。
+
 ### 无线 Wi-Fi Direct 兼容性测试版
 
 **无线 0.1.127** 按车机系统实际提供的 Wi-Fi Direct 功能和服务自动选路，并读取群组接口的实际地址。移除了此前使 MX9 选用普通热点的型号限制。新车型的群组创建及 iPhone 接管效果待实车确认。[下载 APK 与测试说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.127-wifi-direct-compat)
