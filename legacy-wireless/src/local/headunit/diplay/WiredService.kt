@@ -71,6 +71,8 @@ class WiredService:Service() {
   @JvmStatic fun currentProgressMessage():String=live?.progressMessage.orEmpty()
   @JvmStatic fun renderedVideoFrames():Long=live?.sink?.renderedVideoFrames?:0L
   @JvmStatic fun currentFps():Int=live?.selectedFps?:0
+  @JvmStatic fun currentProjectionConfig():ProjectionConfig?=
+   live?.takeIf{it.started&&!it.closed&&!it.failed.get()}?.projectionConfig
   @JvmStatic fun routeMetadataCounts():IntArray {
    val owner=live?.takeUnless{it.closed}?:return IntArray(2)
    return IntArray(2){owner.routeMetadata.get(it)}
@@ -242,6 +244,7 @@ class WiredService:Service() {
  private val startup=ConnectionTimings(bornAt)
  private var requestStartedAt=bornAt
  private var selectedFps=PlaybackOptions.DEFAULT_FPS
+ private var projectionConfig=ProjectionConfig.FALLBACK
  private var benchmarkConnection=false
  private var usbProfile=0
  private var usbBatchId=""
@@ -1126,13 +1129,16 @@ class WiredService:Service() {
   useP2p=i?.getBooleanExtra(MainActivity.EXTRA_FORCE_SOFTAP,false)!=true&&LegacyCarHotspot.usesWifiDirect(this)
   activeProbeUrl=null;wifiIpReady=false;usbBatchId="";usbProfile=UsbStartupProfile.DEFAULT;requestStartedAt=(i?.getLongExtra("request_started_at",bornAt)?:bornAt).takeIf{it in 1..bornAt}?:bornAt;vpnWaitMs=0;connectionId=i?.getStringExtra("connection_id").orEmpty();usbBtDevice=i?.getParcelableExtra<UsbDevice>("usb_bt_device")
   if(cleanupCount.get()>0||connectingWorkers.get()>0||MediaWorkers.busy()){fail(IOException("Previous connection is still releasing; retry shortly"),"previous_connection_cleanup");return START_NOT_STICKY}
+  projectionConfig=ProjectionConfig.fromStartIntent(this,i)
   started=true;registerDetachReceiver()
   if(!useP2p)registerHotspotRecoveryReceiver()
   CrashEvidence.begin(this,connectionId)
   val benchmarkFps=i?.getIntExtra(EXTRA_BENCHMARK_FPS,0)?.takeIf{it in PlaybackOptions.rates()}
   benchmarkConnection=benchmarkFps!=null
   selectedFps=benchmarkFps?:PlaybackOptions.read(this)
-  log("VIDEO_CONFIG","requestedFps=$selectedFps width=${ProjectionConfig.WIDTH} height=${ProjectionConfig.HEIGHT}")
+  try{MainActivity.record(this,"VIDEO_CONFIG",JSONObject().put("connection",connectionId)
+   .put("elapsedMs",SystemClock.elapsedRealtime()-bornAt).put("requestedFps",selectedFps)
+   .put("width",projectionConfig.width).put("height",projectionConfig.height))}catch(_:Exception){}
   log("CONNECT_BUILD",runCatching{packageManager.getPackageInfo(packageName,0).versionName}.getOrDefault("unknown"))
   note("CONNECT_START",if(useP2p)"正在准备 Wi-Fi Direct 局域网和 USB 蓝牙" else "正在检查车载热点并准备 USB 蓝牙")
   log("HYBRID_TRANSPORT","transportMode=${wirelessTransportMode()} sdk=${Build.VERSION.SDK_INT} nativeNcmUsed=false vpnUsed=false donglePresent=${usbBtDevice!=null}")
@@ -1557,13 +1563,13 @@ class WiredService:Service() {
   phase("airplay_listener")
   note("HYBRID_WIFI_HANDOFF",if(useP2p)"正在 Wi-Fi Direct 网卡上启动 AirPlay。" else "正在车载热点网卡上启动 AirPlay。")
   val preferredDecoder=if(LegacyCarHotspot.isSupported(this))mx9a0AvcDecoder else null
-  val renderer=LegacyMedia(null,ProjectionConfig.WIDTH,ProjectionConfig.HEIGHT,preferredDecoder,
+  val renderer=LegacyMedia(null,projectionConfig.width,projectionConfig.height,preferredDecoder,
    outgoingCallSetup={callAudioPhase.outgoingSetup}){log("MEDIA",it)}
   renderer.onVideoFailure={fail(IOException("video decode failure",it),"video_decoder")};renderer.routing=AudioRouting(this,renderer);own(renderer,"media");synchronized(Companion){sink=renderer;renderer.setSurface(surface)}
   val media=CarPlayMediaEngine(renderer,true);val pairings=store.pairings()
   val ipv6ListenerAvailable=ipv6Address!=null
   val configAir=AirPlayConfig(bluetoothName,accessoryMac,hybridBluetoothMac,"320.20",
-   AirPlayDisplayConfig(ProjectionConfig.WIDTH,ProjectionConfig.HEIGHT,fps=selectedFps),microphone=true,
+   AirPlayDisplayConfig(projectionConfig.width,projectionConfig.height,fps=selectedFps),microphone=true,
    port=airplayPort,opusAudio=true,mainBufferedAudio=bufferedAacAvailable)
   recordRuntimeLink("buffered_media_capability","aacDecoder=$bufferedAacAvailable")
   for((address,bound) in listeners){

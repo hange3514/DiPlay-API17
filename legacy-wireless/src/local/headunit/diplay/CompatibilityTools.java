@@ -1210,7 +1210,8 @@ final class CompatibilityTools {
     }
 
     private static boolean isHighValueDiagnostic(String type) {
-        return "VIDEO_CALIBRATION_SAMPLE".equals(type) || "VIDEO_CALIBRATION_RESULT".equals(type) ||
+        return "VIDEO_CONFIG".equals(type) ||
+            "VIDEO_CALIBRATION_SAMPLE".equals(type) || "VIDEO_CALIBRATION_RESULT".equals(type) ||
             "VEHICLE_CAPABILITY_CHECK".equals(type) || "VEHICLE_INTEGRATION".equals(type) ||
             "VEHICLE_YAW_ESTIMATE".equals(type) ||
             "TOUCH_MULTITOUCH".equals(type) ||

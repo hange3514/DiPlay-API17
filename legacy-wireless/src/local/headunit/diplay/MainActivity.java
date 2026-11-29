@@ -152,7 +152,7 @@ public class MainActivity extends Activity {
  private int usbBtScanAttempt,lastUsbBtCandidateCount=-1,lastUsbBtDeviceCount=-1;
  static boolean interactionBusy(){MainActivity a=active;return a!=null&&!a.closed&&(a.startupBuilding||a.busy||a.maintenance||a.permissionPending||a.connectPending||a.connecting||UsbPermissionGate.permissionFlowActive());}
  static boolean isUsbPermissionPending(){MainActivity a=active;return a!=null&&!a.closed&&a.permissionPending;}
- final ExecutorService worker=Executors.newSingleThreadExecutor();TextView status;SurfaceView preview;volatile boolean closed;volatile NetworkDeadline updateRequest;boolean busy;ScrollView controls;boolean connecting;boolean projectionMode,videoReady;ConnectionProgressView connectionProgress;View videoBlank;TextView operationStatus;LinearLayout actionRow;int actionCount;StartupSplashView startupSplash;long activityStartedAt;boolean firstFrameLogged;String uiStage="CONNECT_START",probeAddress;
+ final ExecutorService worker=Executors.newSingleThreadExecutor();TextView status;ProjectionSurface preview;volatile boolean closed;volatile NetworkDeadline updateRequest;boolean busy;ScrollView controls;boolean connecting;boolean projectionMode,videoReady;ConnectionProgressView connectionProgress;View videoBlank;TextView operationStatus;LinearLayout actionRow;int actionCount;StartupSplashView startupSplash;long activityStartedAt;boolean firstFrameLogged;String uiStage="CONNECT_START",probeAddress;
  VehicleCapabilityCheck vehicleCapabilityCheck;
  public void onCreate(Bundle state){
   super.onCreate(state);
@@ -223,7 +223,9 @@ public class MainActivity extends Activity {
   button(root,SWITCH_PHONE_ACTION,new Runnable(){public void run(){requestPhoneSwitch();}});
   updateFrameRateButton();
   TextView footer=new TextView(this);footer.setText("\u6295\u5c4f\u65f6\u6309\u8fd4\u56de\u952e\u6253\u5f00\u63a7\u5236\u9762\u677f");footer.setTextSize(11);footer.setTextColor(0xff71869b);footer.setPadding(0,dp(18),0,dp(4));root.addView(footer);
-  preview=new ProjectionSurface(this);preview.getHolder().setFixedSize(ProjectionConfig.WIDTH,ProjectionConfig.HEIGHT);controls=new ScrollView(this);controls.setFillViewport(true);controls.setClipToPadding(false);controls.addView(root);FrameLayout outer=new FrameLayout(this);outer.setBackgroundColor(0xff050a12);outer.addView(preview,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));videoBlank=new View(this);videoBlank.setBackgroundColor(0xff050a12);videoBlank.setClickable(false);outer.addView(videoBlank,new FrameLayout.LayoutParams(-1,-1));connectionProgress=new ConnectionProgressView(this);connectionProgress.setVisibility(View.GONE);outer.addView(connectionProgress,new FrameLayout.LayoutParams(-1,-1));
+  ProjectionConfig activeProjection=WiredService.currentProjectionConfig();
+  preview=new ProjectionSurface(this,activeProjection==null?ProjectionConfig.detect(this):activeProjection);
+  controls=new ScrollView(this);controls.setFillViewport(true);controls.setClipToPadding(false);controls.addView(root);FrameLayout outer=new FrameLayout(this);outer.setBackgroundColor(0xff050a12);outer.addView(preview,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));videoBlank=new View(this);videoBlank.setBackgroundColor(0xff050a12);videoBlank.setClickable(false);outer.addView(videoBlank,new FrameLayout.LayoutParams(-1,-1));connectionProgress=new ConnectionProgressView(this);connectionProgress.setVisibility(View.GONE);outer.addView(connectionProgress,new FrameLayout.LayoutParams(-1,-1));
   controls.setBackgroundDrawable(panelBackground());int screenWidth=getResources().getDisplayMetrics().widthPixels;int panelWidth=Math.max(dp(1),Math.min(screenWidth,Math.min(dp(420),Math.max(dp(320),screenWidth*44/100))));outer.addView(controls,new FrameLayout.LayoutParams(panelWidth,-1,Gravity.LEFT));ViewGroup splashParent=(ViewGroup)startupSplash.getParent();if(splashParent!=null)splashParent.removeView(startupSplash);outer.addView(startupSplash,new FrameLayout.LayoutParams(-1,-1));setContentView(outer);recordStartup("content_attached");
   videoCalibration.attach(outer);
   outer.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener(){
@@ -1145,8 +1147,18 @@ public class MainActivity extends Activity {
   preview.post(new Runnable(){public void run(){if(!closed)try{record(MainActivity.this,"projection_layout",new JSONObject().put("projectionMode",projectionMode).put("panelVisible",controls.getVisibility()==View.VISIBLE).put("surfaceWidth",preview.getWidth()).put("surfaceHeight",preview.getHeight()).put("windowWidth",preview.getRootView().getWidth()).put("windowHeight",preview.getRootView().getHeight()));}catch(Exception ignored){}}});
  }
  static final class ProjectionSurface extends SurfaceView {
-  ProjectionSurface(Context c){super(c);}
-  protected void onMeasure(int widthSpec,int heightSpec){int w=View.MeasureSpec.getSize(widthSpec),h=View.MeasureSpec.getSize(heightSpec);int width=Math.min(w,h*ProjectionConfig.WIDTH/ProjectionConfig.HEIGHT);setMeasuredDimension(width,width*ProjectionConfig.HEIGHT/ProjectionConfig.WIDTH);}
+  private ProjectionConfig config;
+  ProjectionSurface(Context context,ProjectionConfig config){super(context);setProjectionConfig(config);}
+  void setProjectionConfig(ProjectionConfig next){
+   if(config!=null&&config.width==next.width&&config.height==next.height)return;
+   config=next;
+   getHolder().setFixedSize(config.width,config.height);
+   requestLayout();
+  }
+  protected void onMeasure(int widthSpec,int heightSpec){
+   int width=View.MeasureSpec.getSize(widthSpec),height=View.MeasureSpec.getSize(heightSpec);
+   setMeasuredDimension(config.fitWidth(width,height),config.fitHeight(width,height));
+  }
  }
  static void record(Context c,String name,JSONObject details)throws Exception{
   if("WHEEL_KEY".equals(name)&&details.has("keyCode")){
@@ -1357,6 +1369,8 @@ public class MainActivity extends Activity {
    uiStage=videoReady?"VIDEO_READY":WiredService.currentProgressStage();
    String progressMessage=WiredService.currentProgressMessage();
    if(probeAddress!=null&&"PHONE_START".equals(uiStage))progressMessage="PHONE_PROBE "+probeAddress;
+   ProjectionConfig activeProjection=WiredService.currentProjectionConfig();
+   if(activeProjection!=null)preview.setProjectionConfig(activeProjection);
    if(preview.getHolder().getSurface().isValid())WiredService.attachSurface(this,preview.getHolder().getSurface());
    if(restored){setConnectionStage(uiStage,progressMessage);setProjectionMode(true);}
   }else if(connecting){
@@ -1454,6 +1468,8 @@ public class MainActivity extends Activity {
   bootUsbBtGrantWaiting=false;
   connectionId=UUID.randomUUID().toString();
   connecting=true;videoReady=false;probeAddress=null;uiStage="CONNECT_START";
+  ProjectionConfig projectionConfig=ProjectionConfig.detect(this);
+  preview.setProjectionConfig(projectionConfig);
   if(connectionProgress!=null)connectionProgress.resetForAttempt();
   setConnectionStage(uiStage,"");
   setProjectionMode(!runtimeReconnect||projectionMode);
@@ -1466,6 +1482,7 @@ public class MainActivity extends Activity {
        .putExtra("request_started_at",requestStartedAt).putExtra("usb_bt_device",usbBtDevice)
         .putExtra(EXTRA_RESELECT_PHONE,reselectPhone).putExtra("boot_auto_connect",autoConnectArmed)
         .putExtra("runtime_reconnect",runtimeReconnect).putExtra(EXTRA_FORCE_SOFTAP,forceSoftAp);
+   projectionConfig.writeTo(launch);
    if(unavailablePhones!=null)launch.putStringArrayListExtra(EXTRA_UNAVAILABLE_IPHONES,unavailablePhones);
    if(benchmarkFps>0)launch.putExtra(WiredService.EXTRA_BENCHMARK_FPS,benchmarkFps);
    startService(launch);

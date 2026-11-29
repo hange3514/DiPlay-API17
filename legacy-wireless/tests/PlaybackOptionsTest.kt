@@ -20,16 +20,17 @@ class PlaybackOptionsTest {
     }
 
     @Test fun everyRateAdvertisesItsExactCapOnTheNativeCanvas() {
+        val projection = ProjectionConfig.fromDisplaySize(1280, 720)
         for (rate in PlaybackOptions.rates()) {
-            val display = AirPlayDisplayConfig(ProjectionConfig.WIDTH, ProjectionConfig.HEIGHT, fps = rate)
+            val display = AirPlayDisplayConfig(projection.width, projection.height, fps = rate)
             val config = AirPlayConfig("test", "02:00:00:00:00:01", "02:00:00:00:00:02", "320.20", display)
             val advertised = (AirPlayInfoPlist.build(config)["displays"] as List<*>).single() as Map<*, *>
             assertEquals(rate, advertised["maxFPS"])
-            assertEquals(1024, advertised["widthPixels"])
-            assertEquals(600, advertised["heightPixels"])
+            assertEquals(1280, advertised["widthPixels"])
+            assertEquals(720, advertised["heightPixels"])
             val area = (advertised["viewAreas"] as List<*>).single() as Map<*, *>
-            assertEquals(1024, area["widthPixels"])
-            assertEquals(600, area["heightPixels"])
+            assertEquals(1280, area["widthPixels"])
+            assertEquals(720, area["heightPixels"])
             assertEquals(0, area["originXPixels"])
             assertEquals(0, area["originYPixels"])
         }
