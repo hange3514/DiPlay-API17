@@ -238,7 +238,35 @@ public class MainActivity extends Activity {
  void connectPort(int benchmarkFps){if(connecting){showOperation("\u6b63\u5728\u8fde\u63a5\uff0c\u8bf7\u5148\u505c\u6b62\u540e\u91cd\u8bd5");return;}if(requestStartedAt==0)requestStartedAt=SystemClock.elapsedRealtime();if(preview==null||!preview.getHolder().getSurface().isValid()){show("\u753b\u9762\u5c1a\u672a\u5c31\u7eea");return;}ProjectionConfig config=ProjectionConfig.detect(this);preview.setProjectionConfig(config);connectionId=UUID.randomUUID().toString();connecting=true;videoReady=false;uiStage="CONNECT_START";if(connectionProgress!=null)connectionProgress.resetForAttempt();setConnectionStage(uiStage,"");setProjectionMode(true);WiredService.attachSurface(this,preview.getHolder().getSurface());try{Intent launch=new Intent(this,WiredService.class).putExtra("connection_id",connectionId).putExtra("request_started_at",requestStartedAt).putExtra("vpn_wait_ms",vpnWaitMs);
   config.writeTo(launch);
   if(benchmarkFps>0)launch.putExtra(WiredService.EXTRA_BENCHMARK_FPS,benchmarkFps);startService(launch);}catch(RuntimeException e){requestStartedAt=0;vpnWaitMs=0;connecting=false;setProjectionMode(false);show("\u65e0\u6cd5\u542f\u52a8\u8fde\u63a5\uff0c\u8bf7\u91cd\u8bd5");}}
- final BroadcastReceiver portStatus=new BroadcastReceiver(){public void onReceive(Context c,Intent i){String id=i.getStringExtra("connection_id");if(id==null||id.isEmpty()||!id.equals(connectionId))return;String stage=i.getStringExtra("stage"),message=i.getStringExtra("message");if("VIDEO_READY".equals(stage)&&(!id.equals(WiredService.currentConnectionId())||!WiredService.isVideoReady()))return;setConnectionStage(stage,message);if("VIDEO_READY".equals(stage)){videoReady=true;refreshVideoBlank();setProjectionMode(true);}if("DISCONNECTED".equals(stage)||"STOPPED".equals(stage)||"FAILED".equals(stage)){requestStartedAt=0;vpnWaitMs=0;connecting=false;videoReady=false;setProjectionMode(false);if(videoCalibration.connectionEnded(id))return;if("FAILED".equals(stage)){status.setText("\u8fde\u63a5\u672a\u5b8c\u6210");showOperation("\u8bf7\u68c0\u67e5 USB \u6388\u6743\u548c\u7ebf\u7f06\uff0c\u7136\u540e\u91cd\u8bd5\u6216\u63d0\u4ea4\u65e5\u5fd7");}else if("DISCONNECTED".equals(stage)){status.setText("\u8fde\u63a5\u5df2\u65ad\u5f00");showOperation("\u91cd\u65b0\u63d2\u5165 iPhone \u6216\u70b9\u51fb\u8fde\u63a5");}else{status.setText("\u5df2\u505c\u6b62");}}}};
+ final BroadcastReceiver portStatus=new BroadcastReceiver(){
+  @Override public void onReceive(Context context,Intent intent){
+   String id=intent.getStringExtra("connection_id");
+   if(id==null||id.isEmpty()||!id.equals(connectionId))return;
+   String stage=intent.getStringExtra("stage");
+   if("VIDEO_READY".equals(stage)&&(!id.equals(WiredService.currentConnectionId())||!WiredService.isVideoReady()))return;
+   setConnectionStage(stage,intent.getStringExtra("message"));
+   if("VIDEO_READY".equals(stage)){
+    videoReady=true;
+    refreshVideoBlank();
+    setProjectionMode(true);
+   }
+   if(!"DISCONNECTED".equals(stage)&&!"STOPPED".equals(stage)&&!"FAILED".equals(stage))return;
+   requestStartedAt=0;vpnWaitMs=0;connecting=false;videoReady=false;
+   setProjectionMode(false);
+   if(videoCalibration.connectionEnded(id))return;
+   if("FAILED".equals(stage)){
+    status.setText("连接未完成");
+    String origin=intent.getStringExtra("failure_origin");
+    if("video_decoder".equals(origin)||"first_video_watchdog".equals(origin)){
+     connectionId=""; // Ignore teardown broadcasts for this failed projection.
+     showOperation("video_decoder".equals(origin)?"车机画面解码失败，请提交日志。":"已收到投屏数据，等待首帧超时。请提交日志。");
+    }else showOperation("请检查 USB 授权和线缆，然后重试或提交日志");
+   }else if("DISCONNECTED".equals(stage)){
+    status.setText("连接已断开");
+    showOperation("重新插入 iPhone 或点击连接");
+   }else status.setText("已停止");
+  }
+ };
  public void onBackPressed(){if(videoCalibration.isActive()){videoCalibration.cancel();return;}if(projectionMode){setProjectionMode(false);return;}if(connecting){setProjectionMode(true);return;}super.onBackPressed();}
  protected void onActivityResult(int r,int code,Intent data){super.onActivityResult(r,code,data);if(r==20||r==21){maintenance=false;AutoUsbService.endMaintenance(this);return;}}
  static JSONArray snapshot(Context c)throws Exception{return DiagnosticLog.snapshot(c);}

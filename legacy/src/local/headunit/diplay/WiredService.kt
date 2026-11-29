@@ -324,7 +324,14 @@ class WiredService:Service() {
   if(metric!=null&&(latestPerformance.containsKey(metric)||latestPerformance.size<12))latestPerformance[metric]="ageMs=${SystemClock.elapsedRealtime()-bornAt} "+detail.take(1200)
   val eventType=if(stage=="MEDIA"&&text.startsWith("audio_call_prefill "))"CALL_PLAYOUT_BUFFER" else stage
   try{MainActivity.record(this,eventType,JSONObject().put("detail",detail.take(1200)).put("connection",connectionId).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}catch(_:Exception){}}
- fun note(stage:String,text:String){if(stage=="FAILED")lastFailure=text;log(stage,text);sendBroadcast(Intent("local.headunit.diplay.STATUS").setPackage(packageName).putExtra("message",text).putExtra("stage",stage).putExtra("connection_id",connectionId))}
+ private fun note(stage:String,text:String,failureOrigin:String?=null){
+  if(stage=="FAILED")lastFailure=text
+  log(stage,text)
+  val status=Intent("local.headunit.diplay.STATUS").setPackage(packageName)
+   .putExtra("message",text).putExtra("stage",stage).putExtra("connection_id",connectionId)
+  if(failureOrigin!=null)status.putExtra("failure_origin",failureOrigin)
+  sendBroadcast(status)
+ }
  private fun onFirstVideoFrame() {
   synchronized(resourceLock){
    if(closed||failed.get()||videoReady)return
@@ -339,7 +346,7 @@ class WiredService:Service() {
  }
  private fun safeDiagnosticType(t:Throwable):String { val value=t.javaClass.simpleName.replace(Regex("[^A-Za-z0-9_]"),"").take(48);return value.ifEmpty{"Throwable"} }
  private fun recordFailure(e:Throwable,origin:String){try{var root=e;var count=0;while(root.cause!=null&&root.cause!==root&&count++<8)root=root.cause!!;MainActivity.record(this,"CONNECTION_FAILURE",JSONObject().put("origin",origin).put("phase",activeDiagnosticStage).put("errorType",safeDiagnosticType(e)).put("causeType",safeDiagnosticType(root)).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt).put("videoReady",videoReady).put("usbLinked",usbLinked).put("sessionCount",sessions.size).put("activeSession",session!=null).put("userlandNetworkOpen",userlandNetwork!=null).put("networkBackend","lwip_userland_ncm"))}catch(_:Throwable){}}
- private fun fail(e:Throwable,origin:String="connect_worker"){if(!closed&&failed.compareAndSet(false,true)){recordFailure(e,origin);var cause:Throwable?=e;val chain=ArrayList<String>();while(cause!=null&&chain.size<4){chain.add(cause.javaClass.simpleName+": "+(cause.message?:"connection failed").take(160));cause=cause.cause};note("FAILED",chain.joinToString(" → "));shutdown()}}
+ private fun fail(e:Throwable,origin:String="connect_worker"){if(!closed&&failed.compareAndSet(false,true)){recordFailure(e,origin);var cause:Throwable?=e;val chain=ArrayList<String>();while(cause!=null&&chain.size<4){chain.add(cause.javaClass.simpleName+": "+(cause.message?:"connection failed").take(160));cause=cause.cause};note("FAILED",chain.joinToString(" → "),origin);shutdown()}}
  override fun onCreate(){
   super.onCreate();live=this;audioObserver=OemAudioObserver(this);wheelControl=WheelControl(this,object:WheelControl.Sink {
    override fun session():Any?=this@WiredService.session?.takeIf{!closed&&videoReady&&!it.isClosed}
@@ -475,7 +482,14 @@ class WiredService:Service() {
    .put("requestedFps",selectedFps).put("connection",connectionId)
    .put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}
   log("CONNECT_BUILD",runCatching{packageManager.getPackageInfo(packageName,0).versionName}.getOrDefault("unknown"));note("CONNECT_START","正在建立CarPlay连接");log("CONNECTION_PREWARM","at=service_start identityReady=${ConnectionPrewarm.identityReady()} nativeReady=${ConnectionPrewarm.nativeReady()} nativeStatus=${ConnectionPrewarm.nativePrewarmStatus()} mfiReady=${VerifiedMfiCache.ready()}")
-  watchdog.schedule({if(!closed&&!videoReady&&sink?.receivedVideo!=true)fail(IOException("startup timeout"),"startup_watchdog")},180,TimeUnit.SECONDS)
+  watchdog.schedule({
+   synchronized(resourceLock){
+    if(!closed&&!videoReady){
+     if(sink?.receivedVideo!=true)fail(IOException("startup timeout"),"startup_watchdog")
+     else if(surface?.isValid==true)fail(IOException("Video received without a rendered frame"),"first_video_watchdog")
+    }
+   }
+  },180,TimeUnit.SECONDS)
   val notification=Notification.Builder(this).setSmallIcon(android.R.drawable.stat_sys_upload).setContentTitle("DiPlay CarPlay").setContentText("正在连接，可在应用内停止").build();startForeground(1702,notification)
   try{work.execute{synchronized(resourceLock){if(closed)return@execute;connectingWorkers.incrementAndGet()};try{connect()}catch(e:Throwable){fail(e,"connect_worker")}finally{connectingWorkers.decrementAndGet()}}}catch(e:Throwable){fail(e)};return START_NOT_STICKY
  }
