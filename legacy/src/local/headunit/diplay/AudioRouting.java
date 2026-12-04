@@ -1,5 +1,5 @@
 package local.headunit.diplay;
-import android.content.*;import android.media.*;import android.os.*;import java.io.Closeable;import java.util.*;import org.json.*;
+import android.content.*;import android.media.*;import android.os.*;import java.io.Closeable;import java.util.*;import java.util.concurrent.*;import org.json.*;
 
 /** Selects playback routes while keeping vehicle source and call controls independent. */
 public final class AudioRouting implements Closeable {
@@ -7,6 +7,8 @@ public final class AudioRouting implements Closeable {
  private final LegacyAudioPolicy.CallRoute callRoute;
  private final NavigationAudioRoute navigationRoute;
  private final Map<String,PlaybackFocus> focus=new HashMap<String,PlaybackFocus>();private boolean closed;private int callAudioUsers,previousCallMode=AudioManager.MODE_NORMAL,previousCallVolume,callMaxVolume;private boolean previousCallSpeaker,ownsCallVolume,ownsCallMode,ownsCallSpeaker;
+ private Object mediaLeaseBeforeCall,returningMediaLease;
+ private long returningMediaGeneration,callFocusReleasedAt;
  public AudioRouting(Context c,LegacyMedia m){context=c.getApplicationContext();media=m;secondMusic=secondMusic(c);
   navigationRoute=NavigationAudioRoute.detect(context,secondMusic);
   callRoute=LegacyAudioPolicy.resolveCallRoute(context,secondMusic);
@@ -36,8 +38,25 @@ public final class AudioRouting implements Closeable {
   if(callUsbAssert!=null)callUsbAssert.callStarted();}
  public synchronized void endCallAudio(){if(callAudioUsers<=0)return;if(--callAudioUsers>0)return;if(callRoute==LegacyAudioPolicy.CallRoute.BYD_SAH_MX9_MEDIA)OemAudioObserver.beginSahCallRouteCapture(true);AudioManager a=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);try{int callStream=stream("call");if(ownsCallMode&&a.getMode()==LegacyAudioPolicy.callMode())a.setMode(previousCallMode);if(ownsCallSpeaker&&a.isSpeakerphoneOn()==LegacyAudioPolicy.callSpeakerphone())a.setSpeakerphoneOn(previousCallSpeaker);if(ownsCallVolume&&a.getStreamVolume(callStream)==callMaxVolume)a.setStreamVolume(callStream,previousCallVolume,0);callRouteLog("call_audio_route_restored",previousCallMode,a.getMode(),null);}catch(Exception e){callRouteLog("call_route_restore_failed",previousCallMode,a.getMode(),e.getClass().getSimpleName());}finally{ownsCallVolume=false;ownsCallMode=false;ownsCallSpeaker=false;previousCallMode=AudioManager.MODE_NORMAL;previousCallVolume=0;callMaxVolume=0;previousCallSpeaker=false;if(callUsbAssert!=null)callUsbAssert.callEnded();}}
  private void callRouteLog(String detail,int before,int after,String error){try{AudioManager a=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);int callStream=stream("call");boolean platformPhoneStrategy=callRoute.getPlatformPhoneStrategy();JSONObject j=new JSONObject().put("detail",detail).put("strategy",callRoute.getDiagnosticProfile()).put("previousMode",before).put("activeMode",after).put("platformPhoneStrategy",platformPhoneStrategy).put("modePreservedForOemRoute",!platformPhoneStrategy&&before==after).put("speakerphoneForced",platformPhoneStrategy).put("activeSpeakerphone",a.isSpeakerphoneOn()).put("speakerphonePreservedForOemRoute",!platformPhoneStrategy&&a.isSpeakerphoneOn()==previousCallSpeaker).put("previousSpeakerphone",previousCallSpeaker).put("outputStream",callStream).put("focusStream",callRoute.getOutputStream()).put("clientFocusRequested",LegacyAudioPolicy.usesClientCallFocus(secondMusic)).put("previousVolume",previousCallVolume).put("activeVolume",a.getStreamVolume(callStream)).put("maxVolume",a.getStreamMaxVolume(callStream)).put("volumePolicy",platformPhoneStrategy?"maximize_dedicated_call":(callRoute.getMaximizeVolume()?"maximize_shared_media":"preserve_shared_media")).put("volumeMaxAccepted",ownsCallVolume).put("oemBtPhoneSourceRequested",false).put("audioSystem",AudioSystemEvidence.routingSnapshot(a,context));if(error!=null)j.put("error",error);MainActivity.record(context,"CALL_AUDIO_ROUTE",j);}catch(Exception ignored){}}
- public static void logCallOutput(Context c, AudioTrack track, int stream, String phase, long written,
-                                  long head, float gain, String pcmSummary) {
+ private static final ThreadPoolExecutor callEvidence = callEvidenceWorker();
+ private static ThreadPoolExecutor callEvidenceWorker() {
+  ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 5, TimeUnit.SECONDS,
+      new ArrayBlockingQueue<Runnable>(1), new ThreadPoolExecutor.DiscardPolicy());
+  worker.allowCoreThreadTimeOut(true);
+  return worker;
+ }
+ public static void logCallOutput(final Context c, final AudioTrack track, final int stream,
+                                  final String phase, final long written, final long head,
+                                  final float gain, final String pcmSummary) {
+  // Binder, OEM reflection and report writes must not block AudioTrack feeding.
+  callEvidence.execute(new Runnable() {
+   @Override public void run() {
+    recordCallOutput(c, track, stream, phase, written, head, gain, pcmSummary);
+   }
+  });
+ }
+ private static void recordCallOutput(Context c, AudioTrack track, int stream, String phase,
+                                      long written, long head, float gain, String pcmSummary) {
   try {
    AudioManager audio = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
    int volume = audio.getStreamVolume(stream);
@@ -72,7 +91,68 @@ public final class AudioRouting implements Closeable {
   } catch (Exception ignored) { }
  }
  public float packet(String role){PlaybackFocus f; synchronized(this){if(closed)return 0;f=focus.get(role.equals("assistant")?"media":role);}return f==null?1:f.packet();}
- public void playbackEnded(String role){PlaybackFocus f,mediaFocus;synchronized(this){if(closed)return;f=focus.get(role.equals("assistant")?"media":role);mediaFocus=role.equals("call")?focus.get("media"):null;}if(f!=null)f.playbackEnded();if(mediaFocus!=null)mediaFocus.foreground();}
+ synchronized void watchMediaLeaseBeforeCall(){
+  if(closed)return;
+  mediaLeaseBeforeCall=focus.get("media").activeLease();
+  returningMediaLease=null;
+ }
+ public synchronized void playbackEnded(String role,long recoveryGeneration){
+  if(closed)return;
+  PlaybackFocus activeFocus=focus.get(role.equals("assistant")?"media":role);
+  boolean releasedFullFocus=activeFocus!=null&&activeFocus.playbackEnded();
+  if(!role.equals("call"))return;
+  focus.get("media").foreground();
+  if(recoveryGeneration>0&&releasedFullFocus&&mediaLeaseBeforeCall!=null){
+   returningMediaLease=mediaLeaseBeforeCall;
+   returningMediaGeneration=recoveryGeneration;
+   callFocusReleasedAt=SystemClock.elapsedRealtime();
+  }
+  mediaLeaseBeforeCall=null;
+ }
+ synchronized boolean retryMediaFocusAfterCall(long generation){
+  if(closed||callAudioUsers!=0||returningMediaGeneration!=generation||returningMediaLease==null)return false;
+  long elapsed=SystemClock.elapsedRealtime()-callFocusReleasedAt;
+  if(elapsed<250)return false; // Leave the normal queued Android gain callback time to arrive.
+  Object lease=returningMediaLease;
+  returningMediaLease=null;
+  return elapsed<=2500&&focus.get("media").retryInterruptedLease(lease);
+ }
+ String mediaReturnEvidence(){
+  AudioManager a=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
+  StringBuilder evidence=new StringBuilder(focus.get("media").leaseEvidence());
+  try{
+   evidence.append(" mode=").append(a.getMode())
+       .append(" streamVolume=").append(a.getStreamVolume(AudioManager.STREAM_MUSIC))
+       .append(" streamMax=").append(a.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+       .append(" speaker=").append(a.isSpeakerphoneOn())
+       .append(" sco=").append(a.isBluetoothScoOn())
+       .append(" a2dp=").append(a.isBluetoothA2dpOn())
+       .append(" headset=").append(a.isWiredHeadsetOn())
+       .append(" micMuted=").append(a.isMicrophoneMute());
+   JSONArray devices=AudioSystemEvidence.routingSnapshot(a,null).optJSONArray("streamOutputDevices");
+   if(devices!=null)for(int i=0;i<devices.length();i++){
+    JSONObject device=devices.optJSONObject(i);
+    if(device!=null&&device.optInt("stream",-1)==AudioManager.STREAM_MUSIC&&device.has("deviceMask")){
+     evidence.append(" deviceMask=").append(device.optString("deviceMaskHex"));
+     break;
+    }
+   }
+  }catch(Exception error){evidence.append(" routeEvidenceError=").append(error.getClass().getSimpleName());}
+  return evidence.toString();
+ }
+ String navigationPlaybackEvidence(int stream,String role){
+  PlaybackFocus lease;
+  synchronized(this){lease=focus.get("assistant".equals(role)?"media":role);}
+  String focusEvidence=lease==null?"focusPolicy=none":lease.leaseEvidence();
+  String route=AudioSystemEvidence.navigationOutputEvidence(stream);
+  try{
+   AudioManager manager=(AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
+   return focusEvidence+" "+route+" mode="+manager.getMode()
+       +" streamVolume="+manager.getStreamVolume(stream)+" streamMax="+manager.getStreamMaxVolume(stream)
+       +" musicActive="+manager.isMusicActive()+" speaker="+manager.isSpeakerphoneOn()
+       +" sco="+manager.isBluetoothScoOn()+" headset="+manager.isWiredHeadsetOn();
+  }catch(RuntimeException error){return focusEvidence+" "+route+" routeReadback=unavailable";}
+ }
  public synchronized void foreground(){if(!closed)for(PlaybackFocus f:focus.values())f.foreground();}
  public synchronized void close(){if(closed)return;closed=true;if(callRoute==LegacyAudioPolicy.CallRoute.BYD_SAH_MX9_MEDIA)OemAudioObserver.endCallRouteCapture();if(callUsbAssert!=null)callUsbAssert.close();for(PlaybackFocus f:focus.values())f.close();}
  public static int secondMusic(Context c){try{if(Build.VERSION.SDK_INT!=17||!"MX9A0".equals(Build.MODEL)||c.getPackageManager().getPackageInfo("com.byd.multimediaservice",0).versionCode!=382)return -1;int value=AudioManager.class.getField("STREAM_MUSIC_SECOND").getInt(null);return value==10?value:-1;}catch(Exception e){return -1;}}

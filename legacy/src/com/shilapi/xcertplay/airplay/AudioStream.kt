@@ -229,6 +229,10 @@ class AudioStream(
 
 /** Maps the phone's negotiated audioFormat bits to a decode/render format. */
 object AudioStreamCodec {
+    internal fun recognizesFormatBits(bits: Long): Boolean =
+        bits in PCM_FORMAT || bits == AAC_LC_44K_STEREO || bits == AAC_LC_48K_STEREO ||
+            (bits != 0L && bits and (bits - 1) == 0L && bits and OPUS_MONO != 0L)
+
     fun fromFormatBits(bits: Long, payloadType: Int, audioType: String = "media"): AudioFormat {
         val isAacLc = (bits and (AAC_LC_44K_STEREO or AAC_LC_48K_STEREO)) != 0L
         val isOpus = (bits and OPUS_MONO) != 0L

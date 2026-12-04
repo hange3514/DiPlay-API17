@@ -27,12 +27,12 @@ class SahMx9CallProfileTest {
         assertEquals(AudioManager.STREAM_MUSIC, LegacyAudioPolicy.stream("navigation", -1))
     }
 
-    @Test fun auditedMx9a0RetainsItsCallPolicy() {
+    @Test fun auditedMx9a0UsesTheDriverSelectedMediaVolume() {
         val audited = LegacyAudioPolicy.selectCallRoute(secondMusic = 10, sahMx9 = false)
         assertEquals(LegacyAudioPolicy.CallRoute.BYD_MX9A0_MEDIA, audited)
         assertEquals(AudioManager.STREAM_MUSIC, audited.outputStream)
         assertFalse(audited.platformPhoneStrategy)
-        assertTrue(audited.maximizeVolume)
+        assertFalse(audited.maximizeVolume)
         assertEquals(10, LegacyAudioPolicy.stream("navigation", 10))
     }
 

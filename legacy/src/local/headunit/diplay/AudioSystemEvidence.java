@@ -93,6 +93,22 @@ public final class AudioSystemEvidence {
         return out;
     }
 
+    static String navigationOutputEvidence(int stream) {
+        String mask = "unknown";
+        int forceMedia = -1;
+        int primaryRate = -1;
+        try {
+            mask = hex(invokeInt("getDevicesForStream", new Class<?>[]{Integer.TYPE}, new Object[]{stream}));
+        } catch (Exception | LinkageError ignored) { }
+        try {
+            forceMedia = invokeInt("getForceUse", new Class<?>[]{Integer.TYPE}, new Object[]{1});
+        } catch (Exception | LinkageError ignored) { }
+        try {
+            primaryRate = invokeInt("getPrimaryOutputSamplingRate", new Class<?>[0], new Object[0]);
+        } catch (Exception | LinkageError ignored) { }
+        return "deviceMask=" + mask + " forceMedia=" + forceMedia + " primaryRate=" + primaryRate;
+    }
+
     private static void addStream(JSONArray rows, String name, int stream) throws org.json.JSONException {
         JSONObject row = new JSONObject().put("name", name).put("stream", stream);
         try {

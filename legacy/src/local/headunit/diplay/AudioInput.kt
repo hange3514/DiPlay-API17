@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit
 /** Bounded jitter queue for one audio worker. */
 class AudioInput(
     private val capacity: Int = 12,
+    maxAgeMs: Long = 250,
     private val maxQueuedBytes: Int = 512 * 1024,
     private val now: () -> Long = System::nanoTime,
 ) {
@@ -18,16 +19,17 @@ class AudioInput(
 
     private val queue = ArrayDeque<Packet>(capacity)
     private val monitor = java.lang.Object()
-    private val maxAgeNs = TimeUnit.MILLISECONDS.toNanos(250)
+    private val maxAgeNs = TimeUnit.MILLISECONDS.toNanos(maxAgeMs)
     private var queuedFrames = 0L
     private var queuedBytes = 0
     private var dropped = 0L
     private var clearGeneration = 0L
 
-    fun offer(bytes: ByteArray, sample: Int) = enqueue(bytes, sample, 0, copy = true)
+    fun offer(bytes: ByteArray, sample: Int, audioFrames: Int = 0) =
+        enqueue(bytes, sample, audioFrames, copy = true)
 
-    /** Transfers an RTP buffer that the producer will leave unmodified. */
-    fun offerOwned(bytes: ByteArray, sample: Int, audioFrames: Int) =
+    /** Transfers a fresh array to the consumer. The producer must leave it unmodified. */
+    fun offerOwned(bytes: ByteArray, sample: Int, audioFrames: Int = 0) =
         enqueue(bytes, sample, audioFrames, copy = false)
 
     private fun enqueue(bytes: ByteArray, sample: Int, audioFrames: Int, copy: Boolean) {
@@ -51,8 +53,18 @@ class AudioInput(
 
     fun expired(packet: Packet): Boolean = now() - packet.arrivedNs > maxAgeNs
 
-    /** Hold the first packet outside the queue while waiting for the rest of the reserve. */
-    internal fun awaitPrefill(first: Packet, targetFrames: Int, maxWaitMs: Long): Int = synchronized(monitor) {
+    internal fun interface PrefillCounter {
+        /** A negative result ends this prefill so the consumer can process a new timeline. */
+        fun playableFrames(queued: Iterable<Packet>): Int
+    }
+
+    /** The consumer's first packet is held outside the queue while the rest accumulate. */
+    internal fun awaitPrefill(
+        first: Packet,
+        targetFrames: Int,
+        maxWaitMs: Long,
+        counter: PrefillCounter? = null,
+    ): Int = synchronized(monitor) {
         if (Thread.interrupted()) throw InterruptedException()
         val generation = clearGeneration
         val started = System.nanoTime()
@@ -63,7 +75,9 @@ class AudioInput(
             val current = now()
             if (current - first.arrivedNs > maxAgeNs) return@synchronized 0
             discardExpired(current)
-            val buffered = minOf(Int.MAX_VALUE.toLong(), first.audioFrames + queuedFrames).toInt()
+            val buffered = counter?.playableFrames(queue)
+                ?: minOf(Int.MAX_VALUE.toLong(), first.audioFrames + queuedFrames).toInt()
+            if (buffered < 0) return@synchronized 0
             if (buffered >= targetFrames) return@synchronized buffered
             val remaining = budget - (System.nanoTime() - started)
             if (remaining <= 0) return@synchronized buffered
@@ -72,12 +86,18 @@ class AudioInput(
         0
     }
 
+    fun bufferedFrames(): Int = synchronized(monitor) {
+        discardExpired(now())
+        minOf(Int.MAX_VALUE.toLong(), queuedFrames).toInt()
+    }
+
     fun drop() {
         synchronized(monitor) { dropped++ }
     }
 
     fun drops(): Long = synchronized(monitor) { dropped }
     fun size(): Int = synchronized(monitor) { queue.size }
+
     fun clear() {
         synchronized(monitor) {
             queue.clear()
@@ -90,17 +110,43 @@ class AudioInput(
 
     fun poll(timeoutMs: Long): Packet? = synchronized(monitor) {
         if (Thread.interrupted()) throw InterruptedException()
-        val generation = clearGeneration
-        val started = System.nanoTime()
-        val budget = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (queue.isEmpty() && generation == clearGeneration) {
-            val remaining = budget - (System.nanoTime() - started)
-            if (remaining <= 0) return@synchronized null
-            TimeUnit.NANOSECONDS.timedWait(monitor, remaining)
+        if (queue.isEmpty()) {
+            if (timeoutMs <= 0L) return@synchronized null
+            val generation = clearGeneration
+            val started = System.nanoTime()
+            val budget = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            while (queue.isEmpty() && generation == clearGeneration) {
+                val remaining = budget - (System.nanoTime() - started)
+                if (remaining <= 0) return@synchronized null
+                TimeUnit.NANOSECONDS.timedWait(monitor, remaining)
+            }
+            if (generation != clearGeneration) return@synchronized null
         }
-        if (generation != clearGeneration) return@synchronized null
         discardExpired(now())
         removeFirst()
+    }
+
+    internal enum class ReorderSearch { CONTINUE, MATCH, BOUNDARY }
+
+    /** Bounded, nonblocking lookahead. Unmatched packets remain in FIFO order. */
+    internal fun pollForReorder(limit: Int, inspect: (Packet) -> ReorderSearch): Packet? = synchronized(monitor) {
+        if (Thread.interrupted()) throw InterruptedException()
+        discardExpired(now())
+        val scan = queue.iterator()
+        repeat(limit) {
+            if (!scan.hasNext()) return@synchronized null
+            val packet = scan.next()
+            when (inspect(packet)) {
+                ReorderSearch.CONTINUE -> Unit
+                ReorderSearch.BOUNDARY -> return@synchronized null
+                ReorderSearch.MATCH -> {
+                    scan.remove()
+                    accountRemoval(packet)
+                    return@synchronized packet
+                }
+            }
+        }
+        null
     }
 
     private fun discardExpired(current: Long) {
@@ -112,8 +158,15 @@ class AudioInput(
         }
     }
 
-    private fun removeFirst(): Packet? = queue.pollFirst()?.also {
-        queuedFrames -= it.audioFrames
-        queuedBytes -= it.bytes.size
+    private fun removeFirst(): Packet? {
+        val packet = queue.pollFirst() ?: return null
+        accountRemoval(packet)
+        return packet
+    }
+
+    private fun accountRemoval(packet: Packet) {
+        queuedFrames -= packet.audioFrames
+        queuedBytes -= packet.bytes.size
     }
 }
+

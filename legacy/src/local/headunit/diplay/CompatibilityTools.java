@@ -7,15 +7,20 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.WindowManager;
+import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -25,8 +30,10 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -103,6 +110,21 @@ final class CompatibilityTools {
 
     static void open(final MainActivity activity) {
         if (activity.busy || activity.closed) return;
+        if (activity.connecting) {
+            WiredService.recordStartupObservation();
+            String connection = WiredService.currentConnectionId();
+            boolean ready = WiredService.isVideoReady();
+            boolean valid = activity.isProjectionSurfaceReady();
+            try {
+                MainActivity.record(activity, "PROJECTION_FEEDBACK_MARK", new JSONObject()
+                    .put("phase", "feedback_open").put("videoReady", ready).put("surfaceValid", valid)
+                    .put("diagnosticSummary", "phase=feedback_open connection=" + connection
+                        + " videoReady=" + ready + " surfaceValid=" + valid
+                        + " frames=" + WiredService.renderedVideoFrames()));
+            } catch (Exception ignored) { }
+            requireConsent(activity, new Runnable() { public void run() { askIssue(activity); } });
+            return;
+        }
         final List<String> pending = PendingAttachmentReports.read(
             activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PENDING_CARLIFE, ""));
         final String[] options = pending.isEmpty()
@@ -314,10 +336,19 @@ final class CompatibilityTools {
     }
 
     private static void askIssue(final MainActivity activity) {
-        askIssue(activity, "", true);
+        askIssue(activity, "", true, WiredTrialObservation.EMPTY, false);
     }
 
-    private static void askIssue(final MainActivity activity, String draft, boolean attachPreviouslySelected) {
+    static void openNavigationTrialReport(final MainActivity activity, final String draft) {
+        requireConsent(activity, new Runnable() {
+            @Override public void run() {
+                askIssue(activity, draft, false, WiredTrialObservation.EMPTY, true);
+            }
+        });
+    }
+
+    private static void askIssue(final MainActivity activity, String draft, boolean attachPreviouslySelected,
+                                 WiredTrialObservation previous, final boolean navigationTrial) {
         final EditText input = new EditText(activity);
         input.setSingleLine(false);
         input.setMinLines(2);
@@ -326,15 +357,37 @@ final class CompatibilityTools {
         input.setText(draft);
         input.setSelection(input.length());
         TextView hint = new TextView(activity);
-        hint.setText("只需描述遇到的问题。车机、声卡、通话和方向盘诊断由程序自动附带。");
+        hint.setText(navigationTrial
+            ? "已填入导航对照结果。连接、音频格式、音轨和焦点的记录会随报告提交。"
+            : "只需描述遇到的问题。车机、声卡、通话和方向盘诊断由程序自动附带。");
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(16 * activity.getResources().getDisplayMetrics().density);
         box.setPadding(pad, pad, pad, 0);
         box.addView(hint);
         box.addView(input);
+        final boolean targeted = Build.VERSION.SDK_INT == 17
+            && Build.MANUFACTURER != null && "atc".equalsIgnoreCase(Build.MANUFACTURER.trim())
+            && Build.MODEL != null && "at8317_1753788561".equalsIgnoreCase(Build.MODEL.trim());
+        final WiredTrialObservation.Trial[] trials = WiredTrialObservation.Trial.values();
+        final Spinner[] choices = new Spinner[trials.length];
+        if (targeted && !navigationTrial) {
+            for (WiredTrialObservation.Trial trial : trials) {
+                TextView label = new TextView(activity);
+                label.setText(trial.title);
+                box.addView(label);
+                Spinner choice = new Spinner(activity);
+                ArrayAdapter<String> adapter = new ArrayAdapter<String>(
+                    activity, android.R.layout.simple_spinner_item, trial.labels());
+                adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                choice.setAdapter(adapter);
+                choice.setSelection(previous.choice(trial));
+                choices[trial.ordinal()] = choice;
+                box.addView(choice);
+            }
+        }
         final CheckBox carLife = new CheckBox(activity);
-        if (CarLifeArtifactUpload.hasCarLife(activity)) {
+        if (!navigationTrial && !activity.connecting && CarLifeArtifactUpload.hasCarLife(activity)) {
             carLife.setText("附带原厂百度 CarLife 安装包，用于分析方向盘按键");
             final String saved = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PENDING_CARLIFE, "");
             boolean canAddAttachment = PendingAttachmentReports.read(saved).size() < MAX_PENDING_CARLIFE;
@@ -348,39 +401,53 @@ final class CompatibilityTools {
             }
         }
 
+        ScrollView form = new ScrollView(activity);
+        form.addView(box);
         final AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("描述遇到的问题")
-            .setView(box).setPositiveButton("继续", null).setNegativeButton("取消", null).show();
+            .setView(form).setPositiveButton("继续", null).setNegativeButton("取消", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new android.view.View.OnClickListener() {
             @Override public void onClick(android.view.View view) {
-                final String issue = input.getText().toString().replaceAll("^[\\s\\p{Z}]+|[\\s\\p{Z}]+$", "");
+                int[] selected = new int[trials.length];
+                for (int i = 0; i < selected.length; i++) {
+                    if (choices[i] != null) selected[i] = choices[i].getSelectedItemPosition();
+                }
+                final WiredTrialObservation observation = new WiredTrialObservation(selected);
+                final String draft = input.getText().toString().replaceAll("^[\\s\\p{Z}]+|[\\s\\p{Z}]+$", "");
+                final String issue = draft.isEmpty() ? observation.description() : draft;
                 if (issue.isEmpty() || issue.length() > 1000) {
                     input.setError(issue.isEmpty() ? "请填写问题现象" : "问题说明最多 1000 个字符");
                     return;
                 }
-                final boolean attachCarLife = carLife.isChecked();
+                final boolean attachCarLife = !activity.connecting && carLife.isChecked();
                 dialog.dismiss();
                 new AlertDialog.Builder(activity).setTitle("确认提交")
-                    .setMessage("将问题说明和自动采集的诊断发送到维护者的服务器。诊断范围请见上传说明。公网传输使用 HTTP。" +
+                    .setMessage("将问题说明、所选测试结果和自动采集的诊断发送到维护者的服务器。诊断范围请见上传说明。公网传输使用 HTTP。" +
                         (attachCarLife ? "\n\n报告收到后会单独传送原厂百度 CarLife 的 APK 和可读取的同名 ODEX，用于方向盘按键适配。" : ""))
                     .setPositiveButton("确认提交", new DialogInterface.OnClickListener() {
-                        @Override public void onClick(DialogInterface ignored, int button) { sendReport(activity, issue, attachCarLife); }
+                        @Override public void onClick(DialogInterface ignored, int button) { sendReport(activity, issue, attachCarLife, observation); }
                     })
                     .setNegativeButton("返回修改", new DialogInterface.OnClickListener() {
-                        @Override public void onClick(DialogInterface ignored, int button) { askIssue(activity, issue, attachCarLife); }
+                        @Override public void onClick(DialogInterface ignored, int button) { askIssue(activity, draft, attachCarLife, observation, navigationTrial); }
                     }).show();
             }
         });
     }
 
-    private static void sendReport(final MainActivity activity, final String issue, final boolean includeCarLife) {
+    private static void sendReport(final MainActivity activity, final String issue, final boolean includeCarLife,
+                                   final WiredTrialObservation observation) {
         if (!beginReportJob(activity, "正在筛选并提交兼容性报告…")) return;
         try { activity.worker.execute(new Runnable() { public void run() {
             try {
                 UsbPresenceLog.recordCurrentPhones(activity, "report_submit");
                 FilteredEvents filtered = filterEvents(MainActivity.snapshot(activity));
+                if (!observation.description().isEmpty()) {
+                    JSONObject last = filtered.events.optJSONObject(filtered.events.length() - 1);
+                    filtered.events.put(observation.event(last == null ? 0 : last.optLong("offsetMs", 0)));
+                }
                 String version = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0).versionName;
                 JSONObject alsaEnvironment = CompatibilityEvidence.alsaEnvironment(activity);
                 CompatibilityEvidence.appendIdentity(filtered.events, VehicleIdentityEvidence.collect(activity));
+                filtered.events.put(registeredAvcDecoders());
                 JSONObject body = new JSONObject().put("profile", profile(activity)).put("appVersion", version)
                     .put("issue", issue).put("events", filtered.events).put("alsaEnvironment", alsaEnvironment);
                 if (includeCarLife) body.put("carLifeArtifactsRequested", true)
@@ -503,29 +570,93 @@ final class CompatibilityTools {
     private static final Pattern MUSIC_SUMMARY_NUMBER = Pattern.compile("-?[0-9]{1,16}");
     private static final String VIDEO_RX_WINDOW = "video_rx_window";
     private static final String VIDEO_RENDER_WINDOW = "video_render_window";
+    private static final String VIDEO_USB_WINDOW = "video_usb_window";
+    private static final String VIDEO_CALIBRATION_SAMPLE = "VIDEO_CALIBRATION_SAMPLE";
+    private static final String VIDEO_CALIBRATION_RESULT = "VIDEO_CALIBRATION_RESULT";
+    private static final String[] VIDEO_WINDOW_STAGES = {VIDEO_RX_WINDOW, VIDEO_RENDER_WINDOW, VIDEO_USB_WINDOW};
+    private static final int MIN_VIDEO_WINDOWS_PER_STAGE = 3;
     private static final int MAX_VIDEO_WINDOWS_PER_STAGE = 18;
-    private static final Set<String> VIDEO_RECEIVE_FIELDS = set(
-        "streamType", "requestedFps", "windowMs", "packets", "bytes", "receivedFrames", "receivedFpsMilli",
+    private static final int VIDEO_SUMMARY_CHARS = 768;
+    private static final String NAV_PLAYBACK_EVIDENCE = "NAV_PLAYBACK_EVIDENCE";
+    private static final int NAV_PLAYBACK_BYTES = 18_000;
+    private static final int NAV_PLAYBACK_CONNECTIONS = 4;
+    private static final Pattern NAV_CONNECTION = Pattern.compile("(?:^| )connection=([A-Za-z0-9_.:-]{1,48})(?: |$)");
+    private enum NavigationEvidence {
+        MARKER(8), SETUP(6), BURST(10), STREAM_STATE(16);
+
+        final int events;
+        NavigationEvidence(int events) { this.events = events; }
+
+        static NavigationEvidence of(String phase) {
+            if ("trial_start".equals(phase) || "trial_result".equals(phase) || "trial_finish".equals(phase)
+                || "trial_cancel".equals(phase))
+                return MARKER;
+            if ("setup".equals(phase)) return SETUP;
+            if ("burst_sample".equals(phase)) return BURST;
+            return STREAM_STATE;
+        }
+    }
+    private enum TrialEvidence {
+        CALIBRATION_RESULT(1, 1_000),
+        CALIBRATION_SAMPLE(4, 4_000),
+        STARTUP(8, 5_000),
+        CALL_RETURN(18, 11_000),
+        WINDOW_LIFECYCLE(10, 3_500),
+        OEM_WINDOW(8, 4_500),
+        VOLUME_KEY(8, 2_800);
+
+        final int events;
+        final int bytes;
+        TrialEvidence(int events, int bytes) { this.events = events; this.bytes = bytes; }
+
+        boolean isCalibration() {
+            return this == CALIBRATION_RESULT || this == CALIBRATION_SAMPLE;
+        }
+    }
+    private static final Pattern SAFE_CODEC_NAME = Pattern.compile("[A-Za-z0-9_.-]{1,96}");
+    private static final Set<String> VIDEO_RECEIVE_FIELDS = orderedVideoFields(
+        "width", "height", "requestedFps", "windowMs", "streamType",
+        "receivedFrames", "receivedFpsMilli", "regularSenderPairs", "regularArrivalOver100Ms",
+        "regularDeliveryJitterMaxMs", "decryptSamples", "decryptOver33Ms",
+        "packets", "bytes",
         "senderGapSamples", "senderGapMaxMs", "arrivalGapMaxMs", "deliveryJitterMaxMs",
         "readMaxMs", "headerReadMaxMs", "bodyReadMaxMs", "readsOver250Ms", "processMaxUs",
         "decryptAvgUs", "decryptMaxUs");
-    private static final Set<String> VIDEO_RENDER_FIELDS = set(
-        "streamType", "requestedFps", "windowMs", "submittedFrames", "submittedFpsMilli", "skippedFrames",
+    private static final Set<String> VIDEO_RENDER_FIELDS = orderedVideoFields(
+        "width", "height", "requestedFps", "windowMs", "streamType",
+        "decoderInputFrames", "decoderOutputFrames", "decodeAgeSamples", "decodeAgeMeanUs",
+        "decodeAgeOver16Ms", "decodeAgeOver33Ms", "decodeAgeOver66Ms", "codecInputCapacityDrops",
+        "oversizedAccessUnitDrops", "submittedFrames", "submittedFpsMilli", "skippedFrames",
         "queueDepth", "queuePeak", "droppedFrames", "queueMaxMs", "decodeMaxMs", "surfaceGapMaxMs",
         "releaseMaxUs", "dequeueOverrunMaxUs", "inputMaxUs", "inFlightPeak", "receiveToSurfaceMaxMs",
         "paceHeldFrames", "paceHoldMaxMs", "pressureSkips", "earlyInputReleases", "inputReadyAfterEarlyRelease");
+    private static final Set<String> VIDEO_USB_FIELDS = orderedVideoFields(
+        "windowMs", "usbReadCalls", "usbPositiveReads", "usbBytes", "usbTimeouts", "usbEmptyReads",
+        "usbErrors", "usbReadMaxUs", "usbGapMaxMs", "usbSilenceAtEndMs");
+    private static final Set<String> VIDEO_FORMAT_FIELDS = orderedVideoFields(
+        "width", "height", "cropLeft", "cropTop", "cropRight", "cropBottom");
     private static final Pattern VIDEO_METRIC_NUMBER = Pattern.compile("[0-9]{1,10}");
+
+    private static Set<String> orderedVideoFields(String... names) {
+        return new java.util.LinkedHashSet<String>(java.util.Arrays.asList(names));
+    }
 
     private static FilteredEvents filterEvents(JSONArray source) throws Exception {
         FilteredEvents result = new FilteredEvents();
         ArrayList<EventCandidate> selected = new ArrayList<EventCandidate>();
+        EnumMap<NavigationEvidence, LinkedHashMap<String, List<EventCandidate>>> navigation =
+            new EnumMap<NavigationEvidence, LinkedHashMap<String, List<EventCandidate>>>(NavigationEvidence.class);
+        for (NavigationEvidence category : NavigationEvidence.values())
+            navigation.put(category, new LinkedHashMap<String, List<EventCandidate>>());
         long first = Long.MAX_VALUE;
         for (int i = 0; i < source.length(); i++) first = Math.min(first, source.getJSONObject(i).optLong("time", 0));
         if (first == Long.MAX_VALUE) first = 0;
-        final int runtimeLimit = 199; // One slot is reserved for the fresh identity observation.
-        int wheelCount = 0, callCount = 0, alsaCount = 0, priorityCount = 0;
+        final int runtimeLimit = 197; // Reserve slots for vehicle, codec, and tester observations.
+        int wheelCount = 0, callCount = 0;
+        int[] trialCounts = new int[TrialEvidence.values().length];
+        int alsaCount = 0, priorityCount = 0;
         int transportCount = 0, networkCount = 0, networkMilestoneCount = 0;
-        int receivedWindows = 0, renderedWindows = 0;
+        int receivedWindows = 0, renderedWindows = 0, usbWindows = 0, videoContexts = 0;
         HashSet<String> selectedIds = new HashSet<String>();
         // Keep the newest evidence so old unsubmitted logs cannot crowd out this test run.
         // Reserve keys and call events separately so a busy session cannot displace either.
@@ -536,22 +667,55 @@ final class CompatibilityTools {
                 String raw = row.optString("event", ""); int brace = raw.indexOf('{');
                 String type = (brace >= 0 ? raw.substring(0, brace) : raw).trim();
                 if (!type.matches("[A-Za-z][A-Za-z0-9_]{0,63}")) continue;
+                if (NAV_PLAYBACK_EVIDENCE.equals(type) && pass != -1) continue;
                 JSONObject detail = null;
                 if (brace >= 0) try { detail = new JSONObject(raw.substring(brace)); } catch (Exception ignored) {}
+                if (NAV_PLAYBACK_EVIDENCE.equals(type)) {
+                    if (detail == null) continue;
+                    String phase = detail.optString("phase", "");
+                    String summary = detail.optString("diagnosticSummary", "");
+                    NavigationEvidence category = NavigationEvidence.of(phase);
+                    if (!SAFE_TOKEN.matcher(phase).matches() || summary.length() > VIDEO_SUMMARY_CHARS
+                        || !SAFE_ALSA_SUMMARY.matcher(summary).matches()) continue;
+                    java.util.regex.Matcher connection = NAV_CONNECTION.matcher(summary);
+                    String connectionId = category != NavigationEvidence.MARKER && connection.find()
+                        ? connection.group(1) : "";
+                    LinkedHashMap<String, List<EventCandidate>> sessions = navigation.get(category);
+                    List<EventCandidate> recent = sessions.get(connectionId);
+                    if (recent == null) {
+                        if (sessions.size() >= NAV_PLAYBACK_CONNECTIONS) continue;
+                        recent = new ArrayList<EventCandidate>();
+                        sessions.put(connectionId, recent);
+                    }
+                    if (recent.size() >= category.events) continue;
+                    long time = row.optLong("time", first);
+                    JSONObject event = new JSONObject().put("type", type)
+                        .put("offsetMs", Math.min(86400000L, Math.max(0, time - first)))
+                        .put("data", new JSONObject().put("phase", phase).put("diagnosticSummary", summary));
+                    recent.add(new EventCandidate(time, event, new JSONObject().put("id", rowId), false, false));
+                    selectedIds.add(rowId);
+                    continue;
+                }
                 String detailText = detail == null ? "" : detail.optString("detail", "");
                 boolean alsa = "MEDIA".equals(type) && isAlsaDiagnostic(detailText);
                 boolean wheel = CompatibilityEvidence.isWheel(type);
                 boolean call = CompatibilityEvidence.isAudio(type);
+                TrialEvidence trial = trialEvidence(type, detail);
+                if (trial != null && trial.isCalibration() && pass != -1) continue;
                 boolean priority = isHighValueDiagnostic(type);
                 boolean transport = isTransportDiagnostic(type);
                 boolean network = CompatibilityReportPolicy.isNetworkStackEvent(type);
                 boolean networkMilestone = network && CompatibilityReportPolicy.isNetworkStackMilestone(type, detailText);
                 boolean airplayFailure = "AIRPLAY_FAILURE_RAW".equals(type);
                 String videoEvent = videoWindowEvent(type, detailText);
+                boolean videoContext = isVideoContext(type) && videoContexts < 6;
+                int windows = VIDEO_RX_WINDOW.equals(videoEvent) ? receivedWindows
+                    : VIDEO_USB_WINDOW.equals(videoEvent) ? usbWindows : renderedWindows;
                 if (videoEvent != null && (pass != 0 ||
-                    (VIDEO_RX_WINDOW.equals(videoEvent) ? receivedWindows : renderedWindows) >= MAX_VIDEO_WINDOWS_PER_STAGE)) continue;
-                if (pass == -1 && !(wheel && wheelCount < 28 || call && callCount < 32) ||
-                    pass == 0 && videoEvent == null && !((alsa && alsaCount < 40) || (networkMilestone && networkMilestoneCount < 32) || airplayFailure) ||
+                    windows >= MAX_VIDEO_WINDOWS_PER_STAGE)) continue;
+                if (pass == -1 && !(wheel && wheelCount < 28 || call && callCount < 32 ||
+                        trial != null && trialCounts[trial.ordinal()] < trial.events) ||
+                    pass == 0 && videoEvent == null && !videoContext && !((alsa && alsaCount < 40) || (networkMilestone && networkMilestoneCount < 32) || airplayFailure) ||
                     pass == 1 && (alsa || !priority || transport || priorityCount >= 100) ||
                     pass == 2 && (alsa || !transport || transportCount >= 60 || (network && networkCount >= 36)) ||
                     pass == 3 && (alsa || priority)) continue;
@@ -574,19 +738,38 @@ final class CompatibilityTools {
                                 double n = ((Number)value).doubleValue(); if (!Double.isNaN(n) && !Double.isInfinite(n) && Math.abs(n) <= 1000000000d) safe.put(key, value);
                             } else if (BOOLEAN_FIELDS.contains(key) && value instanceof Boolean) safe.put(key, value);
                             else if (ENUM_FIELDS.contains(key) && value instanceof String && SAFE_TOKEN.matcher((String)value).matches()) safe.put(key, value);
-                            else if (ALSA_SUMMARY_FIELDS.contains(key) && value instanceof String && SAFE_ALSA_SUMMARY.matcher((String)value).matches()) safe.put(key, value);
+                            else if (ALSA_SUMMARY_FIELDS.contains(key) && value instanceof String && SAFE_ALSA_SUMMARY.matcher((String)value).matches()) {
+                                String text = (String)value;
+                                if ("diagnosticSummary".equals(key) && text.length() > VIDEO_SUMMARY_CHARS) {
+                                    int split = text.lastIndexOf(' ', VIDEO_SUMMARY_CHARS);
+                                    text = text.substring(0, split > 0 ? split : VIDEO_SUMMARY_CHARS);
+                                }
+                                safe.put(key, text);
+                            }
                         }
                     }
-                    String code = diagnosticCode(type, detailText);
+                    String code = videoEvent == null ? diagnosticCode(type, detailText) : "";
                     String summary = diagnosticSummary(type, detailText);
                     if (!code.isEmpty()) safe.put("diagnosticCode", code);
-                    if (!summary.isEmpty()) safe.put("diagnosticSummary", summary);
+                    if (!summary.isEmpty() && !safe.has("diagnosticSummary")) safe.put("diagnosticSummary", summary);
                     CompatibilityEvidence.addRuntimeContext(type, detail, safe);
                     if (videoEvent != null) {
                         appendVideoWindow(safe, videoEvent, detailText);
                         if (VIDEO_RX_WINDOW.equals(videoEvent)) receivedWindows++;
+                        else if (VIDEO_USB_WINDOW.equals(videoEvent)) usbWindows++;
                         else renderedWindows++;
+                    } else if ("VIDEO_DECODER_FORMAT".equals(type)) {
+                        appendVideoFormat(safe, detailText);
+                    } else if ("VIDEO_CONFIG".equals(type)) {
+                        StringBuilder videoConfig = new StringBuilder("eventType=video_config");
+                        appendVideoSession(videoConfig, safe);
+                        safe.put("diagnosticSummary", videoConfig.toString());
+                    } else if ("VIDEO_READY".equals(type)) {
+                        StringBuilder firstFrame = new StringBuilder("eventType=video_ready");
+                        appendVideoSession(firstFrame, safe);
+                        safe.put("diagnosticSummary", firstFrame.toString());
                     }
+                    if (videoContext) videoContexts++;
                     if (network) {
                         String networkDetail = CompatibilityReportPolicy.safeNetworkDetail(detailText);
                         if (!networkDetail.isEmpty()) safe.put("networkDetail", networkDetail);
@@ -602,6 +785,7 @@ final class CompatibilityTools {
                 selected.add(new EventCandidate(time, safeEvent, new JSONObject().put("id", rowId), network, networkMilestone));
                 if (wheel) wheelCount++;
                 if (call) callCount++;
+                if (trial != null) trialCounts[trial.ordinal()]++;
                 if (networkMilestone) networkMilestoneCount++;
             }
         }
@@ -610,8 +794,74 @@ final class CompatibilityTools {
         });
         ArrayList<EventCandidate> bounded = new ArrayList<EventCandidate>();
         HashSet<String> boundedIds = new HashSet<String>();
-        int remainingBytes = 42000, networkBudgetBytes = 22000, videoBudgetBytes = 10000;
-        // Preserve the one bounded raw AirPlay failure before routine transport counters.
+        int remainingBytes = 42000, networkBudgetBytes = 22000, videoBudgetBytes = 12000;
+        int[] trialBytes = new int[TrialEvidence.values().length];
+        for (TrialEvidence trial : TrialEvidence.values()) trialBytes[trial.ordinal()] = trial.bytes;
+        java.util.Arrays.fill(trialCounts, 0);
+        // A calibration result and its per-FPS samples are a deliberate test, not periodic windows.
+        for (int i = selected.size() - 1; i >= 0; i--) {
+            EventCandidate item = selected.get(i);
+            TrialEvidence trial = trialEvidence(item.event.optString("type"), item.event.optJSONObject("data"));
+            if (trial == null || !trial.isCalibration() || trialCounts[trial.ordinal()] >= trial.events) continue;
+            int size = item.event.toString().getBytes("UTF-8").length + 8;
+            if (size > remainingBytes || size > trialBytes[trial.ordinal()]) continue;
+            bounded.add(item); boundedIds.add(item.id); remainingBytes -= size;
+            trialBytes[trial.ordinal()] -= size;
+            trialCounts[trial.ordinal()]++;
+        }
+        // Keep the newest negotiation and decoder format with the video timing windows.
+        HashSet<String> videoMetadataTypes = new HashSet<String>();
+        for (int i = selected.size() - 1; i >= 0; i--) {
+            EventCandidate item = selected.get(i);
+            String type = item.event.optString("type");
+            if (!isVideoContext(type) || videoMetadataTypes.contains(type)) continue;
+            int size = item.event.toString().getBytes("UTF-8").length + 8;
+            if (size > remainingBytes || size > videoBudgetBytes) continue;
+            bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; videoBudgetBytes -= size;
+            videoMetadataTypes.add(type);
+        }
+        // Keep recent windows from each stage before adding audio, keys and network history.
+        // USB counters alone cannot distinguish frame delivery from decoder pressure.
+        for (String stage : VIDEO_WINDOW_STAGES) {
+            int kept = 0;
+            for (int i = selected.size() - 1; i >= 0 && kept < MIN_VIDEO_WINDOWS_PER_STAGE; i--) {
+                EventCandidate item = selected.get(i);
+                JSONObject data = item.event.optJSONObject("data");
+                if (data == null || !stage.equals(data.optString("eventType"))) continue;
+                int size = item.event.toString().getBytes("UTF-8").length + 8;
+                if (size > remainingBytes || size > videoBudgetBytes) continue;
+                bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; videoBudgetBytes -= size;
+                kept++;
+            }
+        }
+        for (int i = selected.size() - 1; i >= 0; i--) {
+            EventCandidate item = selected.get(i);
+            TrialEvidence trial = trialEvidence(item.event.optString("type"), item.event.optJSONObject("data"));
+            if (trial == null || trial.isCalibration() || trialCounts[trial.ordinal()] >= trial.events) continue;
+            int size = item.event.toString().getBytes("UTF-8").length + 8;
+            if (size > remainingBytes || size > trialBytes[trial.ordinal()]) continue;
+            bounded.add(item); boundedIds.add(item.id); remainingBytes -= size;
+            trialBytes[trial.ordinal()] -= size;
+            trialCounts[trial.ordinal()]++;
+        }
+        // Reserve the marked comparison and its real audio bursts before adding routine logs.
+        int navigationBytes = NAV_PLAYBACK_BYTES;
+        for (NavigationEvidence category : NavigationEvidence.values()) {
+            int kept = 0;
+            // A busy reconnect must not replace every observation from the previous connection.
+            for (int index = 0; index < category.events && kept < category.events; index++) {
+                for (List<EventCandidate> recent : navigation.get(category).values()) {
+                    if (kept == category.events || index >= recent.size()) continue;
+                    EventCandidate item = recent.get(index);
+                    int size = item.event.toString().getBytes("UTF-8").length + 8;
+                    if (size > remainingBytes || size > navigationBytes) continue;
+                    bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; navigationBytes -= size;
+                    kept++;
+                }
+            }
+        }
+        // One raw failure can be large. It must not displace the timing trace,
+        // call return, or OEM window observations needed to interpret it.
         for (int i = selected.size() - 1; i >= 0; i--) {
             EventCandidate item = selected.get(i);
             if (!"AIRPLAY_FAILURE_RAW".equals(item.event.optString("type"))) continue;
@@ -624,6 +874,7 @@ final class CompatibilityTools {
         int wheelBytes = 5_000, audioBytes = 14_000;
         for (int i = selected.size() - 1; i >= 0; i--) {
             EventCandidate item = selected.get(i);
+            if (boundedIds.contains(item.id)) continue;
             String type = item.event.optString("type");
             boolean wheel = CompatibilityEvidence.isWheel(type);
             if (!wheel && !CompatibilityEvidence.isAudio(type)) continue;
@@ -648,11 +899,10 @@ final class CompatibilityTools {
         // Retain recent video timings after the critical stack anchors, alongside other report evidence.
         for (int i = selected.size() - 1; i >= 0; i--) {
             EventCandidate item = selected.get(i);
+            if (boundedIds.contains(item.id)) continue;
             JSONObject data = item.event.optJSONObject("data");
             String event = data == null ? "" : data.optString("eventType");
-            String type = item.event.optString("type");
-            boolean calibration = "VIDEO_CALIBRATION_SAMPLE".equals(type) || "VIDEO_CALIBRATION_RESULT".equals(type);
-            if (!calibration && !VIDEO_RX_WINDOW.equals(event) && !VIDEO_RENDER_WINDOW.equals(event)) continue;
+            if (!VIDEO_RX_WINDOW.equals(event) && !VIDEO_RENDER_WINDOW.equals(event) && !VIDEO_USB_WINDOW.equals(event)) continue;
             int size = item.event.toString().getBytes("UTF-8").length + 8;
             if (size > remainingBytes || size > videoBudgetBytes) continue;
             bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; videoBudgetBytes -= size;
@@ -670,6 +920,8 @@ final class CompatibilityTools {
             if (size > remainingBytes) continue;
             bounded.add(item); boundedIds.add(item.id); remainingBytes -= size;
         }
+        // The server allows 200 events, including the three append-only report observations.
+        if (bounded.size() > runtimeLimit) bounded.subList(runtimeLimit, bounded.size()).clear();
         java.util.Collections.sort(bounded, new java.util.Comparator<EventCandidate>() {
             public int compare(EventCandidate left, EventCandidate right) { return left.time < right.time ? -1 : left.time == right.time ? 0 : 1; }
         });
@@ -684,18 +936,42 @@ final class CompatibilityTools {
         if ("MEDIA".equals(type) && detail.startsWith("video_progress eventType=" + VIDEO_RENDER_WINDOW + " ")) {
             return VIDEO_RENDER_WINDOW;
         }
+        if ("NCM".equals(type) && detail.startsWith("ncm_bulk_in eventType=" + VIDEO_USB_WINDOW + " ")) {
+            return VIDEO_USB_WINDOW;
+        }
+        return null;
+    }
+
+    private static boolean isVideoContext(String type) {
+        return "VIDEO_CONFIG".equals(type) || "VIDEO_DECODER_FORMAT".equals(type)
+            || "VIDEO_READY".equals(type) || "PROJECTION_UI_READY".equals(type);
+    }
+
+    private static TrialEvidence trialEvidence(String type, JSONObject data) {
+        if (VIDEO_CALIBRATION_RESULT.equals(type)) return TrialEvidence.CALIBRATION_RESULT;
+        if (VIDEO_CALIBRATION_SAMPLE.equals(type)) return TrialEvidence.CALIBRATION_SAMPLE;
+        if ("PROJECTION_STARTUP_TRACE".equals(type) || "PROJECTION_FEEDBACK_MARK".equals(type)) return TrialEvidence.STARTUP;
+        if ("CALL_MEDIA_RETURN".equals(type) || "CALL_STATE_PHASE".equals(type)) return TrialEvidence.CALL_RETURN;
+        if ("PROJECTION_UI".equals(type)) return TrialEvidence.WINDOW_LIFECYCLE;
+        if ("PROJECTION_OEM_WINDOW".equals(type)) return TrialEvidence.OEM_WINDOW;
+        if ("WHEEL_KEY".equals(type) && data != null) {
+            int key = data.optInt("keyCode", -1);
+            if (key == android.view.KeyEvent.KEYCODE_VOLUME_UP || key == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)
+                return TrialEvidence.VOLUME_KEY;
+        }
         return null;
     }
 
     private static void appendVideoWindow(JSONObject out, String event, String detail) throws Exception {
         out.put("eventType", event);
-        boolean receive = VIDEO_RX_WINDOW.equals(event);
-        Set<String> fields = receive ? VIDEO_RECEIVE_FIELDS : VIDEO_RENDER_FIELDS;
+        boolean render = VIDEO_RENDER_WINDOW.equals(event);
+        Set<String> fields = render ? VIDEO_RENDER_FIELDS
+            : VIDEO_USB_WINDOW.equals(event) ? VIDEO_USB_FIELDS : VIDEO_RECEIVE_FIELDS;
         java.util.regex.Matcher matcher = DIAGNOSTIC_TOKEN.matcher(detail);
         while (matcher.find()) {
             String key = matcher.group(1);
             String value = matcher.group(2);
-            if (receive && "ended".equals(key) && ("true".equals(value) || "false".equals(value))) {
+            if (!render && "ended".equals(key) && ("true".equals(value) || "false".equals(value))) {
                 out.put(key, Boolean.parseBoolean(value));
             } else if (fields.contains(key) && VIDEO_METRIC_NUMBER.matcher(value).matches()) {
                 long count = Long.parseLong(value);
@@ -703,18 +979,85 @@ final class CompatibilityTools {
             }
         }
         long windowMs = out.optLong("windowMs");
-        if (!receive && windowMs > 0 && out.has("submittedFrames") && !out.has("submittedFpsMilli")) {
+        if (render && windowMs > 0 && out.has("submittedFrames") && !out.has("submittedFpsMilli")) {
             long fpsMilli = out.optLong("submittedFrames") * 1000000L / windowMs;
             if (fpsMilli <= 1000000000L) out.put("submittedFpsMilli", fpsMilli);
         }
         // Older servers drop newly introduced structured keys. Preserve the same bounded,
         // allowlisted measurements in the existing compatible summary column.
         StringBuilder summary = new StringBuilder("eventType=").append(event);
+        appendVideoSession(summary, out);
+        if (out.has("ended")) appendVideoToken(summary, "ended", out.getBoolean("ended"));
         for (String key : fields) {
-            if (out.has(key)) summary.append(' ').append(key).append('=').append(out.getLong(key));
+            if (out.has(key)) appendVideoToken(summary, key, out.getLong(key));
         }
-        if (out.has("ended")) summary.append(" ended=").append(out.getBoolean("ended"));
         out.put("diagnosticSummary", summary.toString());
+    }
+
+    private static void appendVideoFormat(JSONObject out, String detail) throws Exception {
+        String event = "video_output_format";
+        out.put("eventType", event);
+        StringBuilder summary = new StringBuilder("eventType=").append(event);
+        appendVideoSession(summary, out);
+        java.util.regex.Matcher matcher = DIAGNOSTIC_TOKEN.matcher(detail);
+        while (matcher.find()) {
+            String key = matcher.group(1);
+            String value = matcher.group(2);
+            if ("decoderName".equals(key) && SAFE_CODEC_NAME.matcher(value).matches()) {
+                appendVideoToken(summary, key, value);
+            } else if (VIDEO_FORMAT_FIELDS.contains(key) && VIDEO_METRIC_NUMBER.matcher(value).matches()) {
+                long pixels = Long.parseLong(value);
+                if (pixels > 65535L) continue;
+                out.put(key, pixels);
+                appendVideoToken(summary, key, pixels);
+            }
+        }
+        out.put("diagnosticSummary", summary.toString());
+    }
+
+    private static void appendVideoSession(StringBuilder summary, JSONObject data) {
+        String id = data.optString("connection", "");
+        if (SAFE_TOKEN.matcher(id).matches()) appendVideoToken(summary, "connection", id);
+    }
+
+    private static void appendVideoToken(StringBuilder summary, String key, Object value) {
+        String text = String.valueOf(value);
+        if (summary.length() + key.length() + text.length() + 2 <= VIDEO_SUMMARY_CHARS) {
+            summary.append(' ').append(key).append('=').append(text);
+        }
+    }
+
+    /** Report the platform's AVC decoder order without allocating an OMX component. */
+    private static JSONObject registeredAvcDecoders() throws Exception {
+        StringBuilder names = new StringBuilder();
+        int count = 0;
+        String status = "complete";
+        try {
+            int total = MediaCodecList.getCodecCount();
+            if (total > 128) status = "partial";
+            for (int i = 0; i < Math.min(total, 128); i++) {
+                MediaCodecInfo codec = MediaCodecList.getCodecInfoAt(i);
+                if (codec.isEncoder()) continue;
+                for (String mime : codec.getSupportedTypes()) {
+                    if (!"video/avc".equalsIgnoreCase(mime)) continue;
+                    count++;
+                    String name = codec.getName();
+                    if (name != null && SAFE_CODEC_NAME.matcher(name).matches() && names.length() + name.length() < 640) {
+                        if (names.length() != 0) names.append(',');
+                        names.append(name);
+                    } else {
+                        status = "partial";
+                    }
+                    break;
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            status = names.length() == 0 ? "unavailable" : "partial";
+        }
+        String summary = "eventType=video_avc_inventory status=" + status + " avcRegistered=" + count;
+        if (names.length() != 0) summary += " avcCandidates=" + names;
+        return new JSONObject().put("offsetMs", 0).put("type", "VIDEO_DECODER_INVENTORY")
+            .put("data", new JSONObject().put("eventType", "video_avc_inventory").put("diagnosticSummary", summary));
     }
 
     private static boolean isAlsaDiagnostic(String text) {
@@ -722,7 +1065,7 @@ final class CompatibilityTools {
     }
 
     private static boolean isHighValueDiagnostic(String type) {
-        return "VIDEO_CONFIG".equals(type) || "VIDEO_CALIBRATION_SAMPLE".equals(type) || "VIDEO_CALIBRATION_RESULT".equals(type) ||
+        return isVideoContext(type) || "PROJECTION_UI".equals(type) ||
             "WHEEL_KEY".equals(type) || "WHEEL_CONTROL".equals(type) || "USB_DEVICE".equals(type) ||
             "APP_STARTUP".equals(type) || "USB_DEFAULT_HANDLER".equals(type) ||
             "USB_PERMISSION_REQUEST".equals(type) || "USB_PERMISSION_RESULT".equals(type) || "USB_PERMISSION_WAIT".equals(type) ||

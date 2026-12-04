@@ -8,6 +8,25 @@ import org.junit.Test
 
 class VideoCalibrationTest {
     @Test
+    fun reportKeepsAllFourDisplayedRatesAndGapsWithoutARecommendation() {
+        val samples = listOf(
+            runAt(25).copy(durationMs = 10_000, receivedFrames = 181, surfaceSubmittedFrames = 181, surfaceGapMaxMs = 621),
+            runAt(15).copy(durationMs = 10_000, receivedFrames = 134, surfaceSubmittedFrames = 134, surfaceGapMaxMs = 740),
+            runAt(20).copy(durationMs = 10_000, receivedFrames = 164, surfaceSubmittedFrames = 164, surfaceGapMaxMs = 880),
+            runAt(30).copy(durationMs = 10_000, receivedFrames = 215, surfaceSubmittedFrames = 215, surfaceGapMaxMs = 767),
+        ).map { it.copy(movingFrames = it.receivedFrames) }
+        val result = VideoCalibration.evaluate(samples)
+        val report = VideoCalibration.reportSummary(result, "BASIC")
+        assertNull(result.recommendedFps)
+        assertTrue(report.contains("leg1Fps=25"))
+        assertTrue(report.contains("leg1RxMilli=18100 leg1SubmitMilli=18100 leg1GapMs=621"))
+        assertTrue(report.contains("leg2RxMilli=13400 leg2SubmitMilli=13400 leg2GapMs=740"))
+        assertTrue(report.contains("leg3RxMilli=16400 leg3SubmitMilli=16400 leg3GapMs=880"))
+        assertTrue(report.contains("leg4RxMilli=21500 leg4SubmitMilli=21500 leg4GapMs=767"))
+        assertTrue(report.length <= 740)
+    }
+
+    @Test
     fun selectsHighestRateSupportedByMeasuredWindowsOnApi17() {
         val result = VideoCalibration.evaluate(listOf(runAt(30), runAt(15), runAt(20)))
 
@@ -21,7 +40,8 @@ class VideoCalibrationTest {
     @Test
     fun rejectsBurstWithGoodAverageAndSeparatesObservedFailureFromMissingData() {
         val burst = runAt(30).copy(lowestWindowSurfaceFpsMilli = 17_000)
-        val result = VideoCalibration.evaluate(listOf(runAt(15), runAt(20), burst))
+        val slow25 = runAt(25).copy(lowestWindowSurfaceFpsMilli = 16_000)
+        val result = VideoCalibration.evaluate(listOf(runAt(15), runAt(20), slow25, burst))
 
         assertEquals(20, result.recommendedFps)
         assertEquals(VideoCalibration.Reason.LOW_WORST_WINDOW_RATE, result.evaluations.last().reason)

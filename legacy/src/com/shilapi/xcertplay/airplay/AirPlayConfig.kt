@@ -76,6 +76,8 @@ data class AirPlayConfig(
      * ahead of time over TCP, so short Wi-Fi gaps do not interrupt it.
      */
     val mainBufferedAudio: Boolean = false,
+    /** Prefer wider-band playback for ordinary prompts when the user enables it. */
+    val speechWithout8And16Khz: Boolean = false,
 )
 
 /** The offer, SETUP and controls must all honor the user's audio-output setting. */

@@ -7,7 +7,7 @@ object PlaybackOptions {
     const val DEFAULT_FPS = 60
     private const val PREFERENCES = "playback"
     private const val FRAME_RATE_KEY = "fps"
-    private val basicRates = intArrayOf(15, 20, 30)
+    private val basicRates = intArrayOf(15, 20, 25, 30)
     private val highRates = intArrayOf(30, 40, 50, 60)
     private val frameRates = (basicRates.asList() + highRates.asList()).distinct().toIntArray()
 

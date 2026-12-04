@@ -55,6 +55,8 @@ if __name__=='__main__':
     with zipfile.ZipFile(BUILD/'unsigned.apk','a',compression=zipfile.ZIP_DEFLATED) as z:
         for f in (BUILD/'dex').glob('*.dex'):z.write(f,f.name)
         z.write(BUILD/'libdiplayusb.so','lib/armeabi-v7a/libdiplayusb.so')
+        echo_native=Path(os.environ['DIPLAY_CALL_ECHO_NATIVE']).expanduser().resolve(strict=True)
+        z.write(echo_native,'lib/armeabi-v7a/libdiplay_call_echo.so')
     run([bt/'zipalign.exe','-f','4',BUILD/'unsigned.apk',BUILD/'aligned.apk'],'align')
     dist=ROOT/'dist';dist.mkdir(exist_ok=True)
     manifest=(ROOT/'AndroidManifest.xml').read_text(encoding='utf-8')

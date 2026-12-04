@@ -50,7 +50,10 @@ object AirPlayInfoPlist {
         )
         if (!config.disableAudioOutput) {
             info["audioLatencies"] = audioLatencies()
-            info["audioFormats"] = audioFormats(config.entertainmentSampleRate, config.microphone, config.mainBufferedAudio)
+            info["audioFormats"] = audioFormats(
+                config.entertainmentSampleRate, config.microphone, config.mainBufferedAudio,
+                config.speechWithout8And16Khz,
+            )
         }
         // This receiver has no OEM home-screen to switch to. Advertising enhancedRequestCarUI
         // makes iOS offer a vehicle tile that this API 17 app cannot service.
@@ -114,6 +117,7 @@ object AirPlayInfoPlist {
         entertainmentRate: Int,
         microphone: Boolean,
         mainBuffered: Boolean = false,
+        speechWithout8And16Khz: Boolean = false,
     ): List<Map<String, Any?>> {
         fun format(type: Int, audioType: String, outputFormats: Int, inputFormats: Int? = null): Map<String, Any?> {
             val entry = linkedMapOf<String, Any?>(
@@ -128,6 +132,9 @@ object AirPlayInfoPlist {
         val is48 = entertainmentRate == 48000
         val pcmVoice = 0x3fc
         val pcm = pcmVoice or (if (is48) 0xc000 else 0xc00)
+        // The phone chooses one advertised format. Remove both channel layouts
+        // at 8/16 kHz for prompts only, as in upstream DiPlay.
+        val speech = if (speechWithout8And16Khz) pcm and 0x3c.inv() else pcm
         val pcmMono = 0x154 or (if (is48) 0x4000 else 0x400)
         val opus = 0 // API17 port advertises only implemented PCM microphone/downlink formats.
         val aacLc = if (is48) 0x800000 else 0x400000
@@ -137,12 +144,12 @@ object AirPlayInfoPlist {
         return listOf(
             format(100, "compatibility", pcm, pcmInput),
             format(101, "compatibility", pcm),
-            format(100, "default", pcm or opus, wirelessInput),
-            format(100, "alert", pcm or opus),
+            format(100, "default", speech or opus, wirelessInput),
+            format(100, "alert", speech or opus),
             format(100, "media", pcm),
             format(100, "telephony", pcmMono or opus, wirelessInput),
             format(100, "speechRecognition", pcmMono or opus, wirelessInput),
-            format(101, "default", pcm or opus),
+            format(101, "default", speech or opus),
             format(102, "media", aacLc),
         ) + if (mainBuffered) {
             // The buffered music stream; the iPhone (iOS 27) opened it only with AAC-LC, not PCM or ALAC.

@@ -11,7 +11,7 @@ object LegacyAudioPolicy {
   val maximizeVolume:Boolean,
   val diagnosticProfile:String
  ) {
-  BYD_MX9A0_MEDIA(AudioManager.STREAM_MUSIC,false,true,"byd_mx9a0_media"),
+  BYD_MX9A0_MEDIA(AudioManager.STREAM_MUSIC,false,false,"byd_mx9a0_media"),
   BYD_SAH_MX9_MEDIA(AudioManager.STREAM_MUSIC,false,false,"byd_sah_mx9_410_media"),
   DEFAULT_MEDIA(AudioManager.STREAM_MUSIC,false,false,"default_media")
  }

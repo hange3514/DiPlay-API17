@@ -54,6 +54,7 @@ interface AirPlaySessionListener {
     fun onSessionActive(session: AirPlaySession) {}
     fun onSessionEnded(session: AirPlaySession) {}
     fun onVideoFrameRendered(session: AirPlaySession) {}
+    fun onMainScreenSetupFlushed(session: AirPlaySession, atNanos: Long) {}
     fun onTransportError(message: String) {}
     fun onDeviceInfo(session: AirPlaySession, info: AirPlayDeviceInfo) {}
     fun onProtocolFailure(session: AirPlaySession, evidence: AirPlayFailureEvidence) {}
@@ -479,6 +480,7 @@ class AirPlaySession(
         var accumulated = ByteArray(0)
         val buffer = ByteArray(READ_CHUNK_BYTES)
         var closeReason = "session closed"
+        var mainScreenSetupFlushed = false
         try {
             while (!closed.get()) {
                 val count = input.read(buffer)
@@ -503,6 +505,7 @@ class AirPlaySession(
                 accumulated += plaintext
                 val parsed = RtspMessage.parseMessages(accumulated)
                 accumulated = parsed.rest
+                var mainScreenSetupInBatch = false
                 for (request in parsed.messages) {
                     val cseq = request.headers["cseq"] ?: "-"
                     val path = request.path.lowercase()
@@ -521,6 +524,8 @@ class AirPlaySession(
                         "airplay control rx headers=${request.headers} " +
                             "bodyHex=${request.body.toHex()}",
                     )
+                    val trackMainScreenSetup = !mainScreenSetupFlushed && request.method == "SETUP"
+                    val previousMainScreen = if (trackMainScreenSetup) mainScreenToken else null
                     val response = try {
                         handle(request)
                     } catch (error: Exception) {
@@ -552,6 +557,10 @@ class AirPlaySession(
                     val wire = RtspMessage.buildResponse(request, response)
                     if (WIRE_TRACE) trace("airplay control tx wireHex=${wire.toHex()}")
                     output.write(cipher?.encrypt(wire) ?: wire)
+                    if (trackMainScreenSetup && (response.status ?: 200) == 200) {
+                        val screen = mainScreenToken
+                        if (screen != null && screen !== previousMainScreen) mainScreenSetupInBatch = true
+                    }
                     if (cipher == null && pairVerify.controlKeys != null) {
                         val keys = pairVerify.controlKeys!!
                         cipher = ControlCipher(keys.readKey, keys.writeKey)
@@ -559,6 +568,10 @@ class AirPlaySession(
                     }
                 }
                 output.flush()
+                if (mainScreenSetupInBatch) {
+                    mainScreenSetupFlushed = true
+                    runCatching { listener.onMainScreenSetupFlushed(this, System.nanoTime()) }
+                }
                 notifySetupResponseSent()
             }
         } catch (error: Exception) {

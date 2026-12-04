@@ -52,6 +52,8 @@ class CarPlayMediaEngine(
     private val sink: MediaSink,
     private val microphoneEnabled: Boolean = false,
     private val audioCaptureDirectory: File? = null,
+    private val onPrimaryScreenStartup: (ScreenStartup, Long) -> Unit = { _, _ -> },
+    private val onAudioSetup: ((Int, Long?, AudioFormat, Boolean) -> Unit)? = null,
 ) : AirPlayMediaHandler {
     internal data class StreamKey(
         val session: AirPlaySession,
@@ -146,6 +148,9 @@ class CarPlayMediaEngine(
         val screen = ScreenStream(
             key, session::logDebug, session.localAddress ?: local.headunit.diplay.LegacySockets.anyAddress(),
             streamType = type,
+            onStartup = { stage, atNanos ->
+                if (type == STREAM_TYPE_MAIN_SCREEN) onPrimaryScreenStartup(stage, atNanos)
+            },
         )
         val owner = OwnedScreen(streamKey, screen)
         var previousAtKey: Closeable? = null
@@ -236,17 +241,20 @@ class CarPlayMediaEngine(
         audioCaptures.remove(streamKey)?.close()
         sink.onAudioStopped(streamId)
 
-        val key = outputKey(session, stream) ?: return null
+        val key = outputKey(session, stream)
+        val formatBits = (stream["audioFormat"] as? Number)?.toLong()
         val format = AudioStreamCodec.fromFormatBits(
-            (stream["audioFormat"] as? Number)?.toLong() ?: 0L,
+            formatBits ?: 0L,
             type,
             audioType,
         )
+        onAudioSetup?.invoke(type, formatBits, format, key != null)
+        if (key == null) return null
         Log.i(
             TAG,
             "airplay audio format type=$type audioType=$audioType codec=${format.codec} " +
                 "rate=${format.sampleRate} channels=${format.channels} " +
-                "formatBits=0x${java.lang.Long.toHexString((stream["audioFormat"] as? Number)?.toLong() ?: 0L)} " +
+                "formatBits=0x${java.lang.Long.toHexString(formatBits ?: 0L)} " +
                 "micPort=${(stream["dataPort"] as? Number)?.toInt() ?: 0}",
         )
         session.logDebug("audio_setup type=$type kind=$audioType codec=${format.codec} rate=${format.sampleRate} channels=${format.channels}")
@@ -295,7 +303,8 @@ class CarPlayMediaEngine(
             alive = { !session.isClosed && audioDeliveries[streamKey] === delivery },
             start = { firstSample -> meta.firstSample = firstSample; meta.originNs = System.nanoTime(); sink.onAudioStarted(streamId, format, firstSample); microphoneGate?.onDownlink() },
             packet = { rtp, sample -> sink.onAudioRtp(streamId, format, rtp, sample) },
-            stop = { try { sink.onAudioStopped(streamId) } finally { microphoneGate?.close() } },
+            stop = { sink.onAudioStopped(streamId) },
+            stopCapture = microphoneGate?.let { it::close },
         )
         val installed = synchronized(streamOwnershipLock) {
             if (session.isClosed) false else {

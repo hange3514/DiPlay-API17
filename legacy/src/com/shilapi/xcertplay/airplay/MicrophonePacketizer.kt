@@ -129,7 +129,11 @@ object MicrophonePacketizer {
     /** AirPlay LPCM downlink uses the opposite byte order from Android AudioTrack PCM16. */
     fun toAndroidPcm16(wireBigEndian: ByteArray): ByteArray {
         require(wireBigEndian.size % 2 == 0) { "PCM16 payload must contain complete samples" }
-        val output = wireBigEndian.copyOf()
+        return wireBigEndian.copyOf().also(::swapPcm16ByteOrder)
+    }
+
+    internal fun swapPcm16ByteOrder(output: ByteArray) {
+        require(output.size % 2 == 0)
         var index = 0
         while (index < output.size) {
             val first = output[index]
@@ -137,7 +141,6 @@ object MicrophonePacketizer {
             output[index + 1] = first
             index += 2
         }
-        return output
     }
 
     private fun putU16Be(target: ByteArray, offset: Int, value: Int) {

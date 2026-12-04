@@ -1,5 +1,5 @@
 from pathlib import Path
-import os,subprocess,zipfile
+import os,re,subprocess,zipfile
 import build
 json_runtime=Path(os.environ.get('DIPLAY_TEST_JSON_JAR', build.TC/'android-json-test.jar'))
 if not json_runtime.is_file():
@@ -23,6 +23,9 @@ stub_classes=build.BUILD/'jvm-stubs';stub_classes.mkdir(exist_ok=True)
 build.run([build.JAVA.with_name('javac.exe'),'-source','8','-target','8','-d',stub_classes,build.ROOT/'tests/stubs/android/util/Log.java'],'test-log-stub')
 with zipfile.ZipFile(build.BUILD/'tests.jar','a') as jar:
  for stub in stub_classes.rglob('*.class'):jar.write(stub,stub.relative_to(stub_classes).as_posix())
-testnames=[('local.headunit.diplay.' if f.parent.name=='tests' else 'com.shilapi.xcertplay.'+f.parent.name+'.')+f.stem for f in files]
+testnames=[]
+for file in files:
+    package=re.search(r'^package[ \t]+([\w.]+)',file.read_text(encoding='utf-8-sig'),re.MULTILINE)
+    testnames.append((package.group(1)+'.' if package else '')+file.stem)
 build.run([build.JAVA,'-cp',str(build.BUILD/'tests.jar')+os.pathsep+cp,'org.junit.runner.JUnitCore',*testnames],'protocol-tests')
 print((build.BUILD/'protocol-tests.log').read_text(encoding='utf-8',errors='replace'))

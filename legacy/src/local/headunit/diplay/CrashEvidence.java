@@ -48,11 +48,22 @@ final class CrashEvidence {
         connectionStartedElapsed = now;
         currentUsbLinked = false;
         currentVideoReady = false;
-        writeMarker(c, id, "service_start", now, false, false);
+        writeMarker(c, id, "service_start", now, false, false, true);
     }
 
     static void updateStage(Context context, String connectionId, String stage,
                             boolean usbLinked, boolean videoReady) {
+        updateStage(context, connectionId, stage, usbLinked, videoReady, true);
+    }
+
+    static void markVideoReady(Context context, String connectionId, boolean usbLinked) {
+        // apply() updates the process marker immediately and queues its disk write.
+        // The first decoded frame must not make the decoder wait on a flash fsync.
+        updateStage(context, connectionId, "video_active", usbLinked, true, false);
+    }
+
+    private static void updateStage(Context context, String connectionId, String stage,
+                                    boolean usbLinked, boolean videoReady, boolean durable) {
         Context c = application(context);
         if (c == null) return;
         String id = safe(connectionId, 48, "unknown");
@@ -61,7 +72,7 @@ final class CrashEvidence {
         currentPhase = next;
         currentUsbLinked = usbLinked;
         currentVideoReady = videoReady;
-        writeMarker(c, id, next, connectionStartedElapsed, usbLinked, videoReady);
+        writeMarker(c, id, next, connectionStartedElapsed, usbLinked, videoReady, durable);
     }
 
     static void end(Context context, String connectionId, String stage, long elapsedMs) {
@@ -90,9 +101,9 @@ final class CrashEvidence {
     }
 
     private static void writeMarker(Context c, String id, String stage, long startedElapsed,
-                                    boolean usbLinked, boolean videoReady) {
+                                    boolean usbLinked, boolean videoReady, boolean durable) {
         try {
-            c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            SharedPreferences.Editor marker = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean("active", true)
                 .putString("connection", id)
                 .putString("phase", stage)
@@ -100,8 +111,9 @@ final class CrashEvidence {
                 .putLong("startedAt", startedElapsed)
                 .putLong("stageAt", SystemClock.elapsedRealtime())
                 .putBoolean("usbLinked", usbLinked)
-                .putBoolean("videoReady", videoReady)
-                .commit();
+                .putBoolean("videoReady", videoReady);
+            if (durable) marker.commit();
+            else marker.apply();
         } catch (Throwable ignored) {
             // Diagnostics must never interrupt the USB/CarPlay path.
         }

@@ -72,6 +72,28 @@ object VideoCalibration {
     @JvmStatic
     fun evaluate(samples: List<Sample>): Result = evaluate(samples, PlaybackOptions.calibrationRates(false))
 
+    /** The exact results displayed in the comparison dialog, in milliframes/second. */
+    @JvmStatic
+    fun reportSummary(result: Result, group: String): String = buildString {
+        append("group=").append(group)
+        append(" status=").append(result.status.name)
+        append(" recommendedFps=").append(result.recommendedFps ?: 0)
+        append(" provisional=").append(result.provisional)
+        append(" evidence=").append(result.reference.name)
+        for ((index, evaluation) in result.evaluations.withIndex()) {
+            val sample = evaluation.sample
+            val ratePrefix = "leg${index + 1}"
+            append(' ').append(ratePrefix).append("Fps=").append(sample.requestedFps)
+            append(' ').append(ratePrefix).append("Outcome=").append(evaluation.reason.name)
+            if (!sample.completed || sample.durationMs <= 0) continue
+            append(' ').append(ratePrefix).append("RxMilli=")
+                .append(sample.receivedFrames * 1_000_000L / sample.durationMs)
+            append(' ').append(ratePrefix).append("SubmitMilli=")
+                .append(sample.surfaceSubmittedFrames * 1_000_000L / sample.durationMs)
+            append(' ').append(ratePrefix).append("GapMs=").append(sample.surfaceGapMaxMs)
+        }
+    }
+
     @JvmStatic
     fun evaluate(samples: List<Sample>, plannedRates: IntArray): Result {
         val testedRates = plannedRates.filter { it in supportedRates }.toSet()

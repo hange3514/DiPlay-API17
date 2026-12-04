@@ -330,11 +330,10 @@ final class VideoCalibrationPanel {
     }
 
     private void logResult(VideoCalibration.Result result) {
-        Integer recommended = result.getRecommendedFps();
         try {
             MainActivity.record(activity, "VIDEO_CALIBRATION_RESULT", new JSONObject().put("stage", "result")
-                .put("diagnosticSummary", "recommendedFps=" + (recommended == null ? 0 : recommended)
-                    + " status=" + result.getStatus().name() + " provisional=" + result.getProvisional()));
+                .put("eventType", "video_calibration_result")
+                .put("diagnosticSummary", VideoCalibration.reportSummary(result, group.name())));
         } catch (Exception ignored) {}
     }
 

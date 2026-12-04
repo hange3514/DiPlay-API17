@@ -78,6 +78,7 @@ class NcmUsbBridge internal constructor(
     private var initialReadTimeouts=0
     private var firstReadAt=0L
     private var readWaitMs=0L
+    private val bulkInTiming = NcmBulkInTiming()
     private val openedAt = System.nanoTime()
     @Volatile private var linkUpAt = 0L
     @Volatile private var carrierUp = false
@@ -250,21 +251,35 @@ class NcmUsbBridge internal constructor(
     fun recv(timeoutMillis: Long): ByteArray? {
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
         earlyReceive.handoff()
-        synchronized(readLock) {
-            checkOpen()
-            if (frames.isNotEmpty()) return pollFrame()
-
-            val deadline = System.nanoTime() + timeoutMillis * NANOS_PER_MILLISECOND
-            while (true) {
+        var window: NcmBulkInTiming.Sample? = null
+        try {
+            synchronized(readLock) {
+                checkOpen()
                 if (frames.isNotEmpty()) return pollFrame()
-                val remainingNanos = deadline - System.nanoTime()
-                if (remainingNanos <= 0) return null
-                val chunkLength =
-                    readChunk((remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND)
-                        ?: continue
-                appendBuffered(readBuffer, chunkLength)
+
+                val deadline = System.nanoTime() + timeoutMillis * NANOS_PER_MILLISECOND
+                try {
+                    while (true) {
+                        if (frames.isNotEmpty()) return pollFrame()
+                        val remainingNanos = deadline - System.nanoTime()
+                        if (remainingNanos <= 0) return null
+                        val chunkLength = readChunk(
+                            (remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND,
+                            measureSteadyBulk = true,
+                        ) ?: continue
+                        appendBuffered(readBuffer, chunkLength)
+                    }
+                } finally {
+                    window = bulkInTiming.take()
+                }
             }
+        } finally {
+            reportBulkInTiming(window)
         }
+    }
+
+    private fun reportBulkInTiming(sample: NcmBulkInTiming.Sample?) {
+        if (sample != null) runCatching { onDiagnostic(sample.diagnostic()) }
     }
 
     override fun close() {
@@ -280,10 +295,14 @@ class NcmUsbBridge internal constructor(
         val lastAppleAge=lastAppleLinkAtNanos.takeIf{it>0L}?.let{((now-it)/1_000_000L).coerceAtLeast(0L)}?:-1L
         val lastCarrierAge=linkUpAt.takeIf{it>0L}?.let{((now-it)/1_000_000L).coerceAtLeast(0L)}?:-1L
         onDiagnostic("ncm status summary notifications=${statusNotificationCount.get()} readTimeouts=${statusReadTimeoutCount.get()} readErrors=${statusReadErrorCount.get()} appleLinkNotifications=${appleLinkNotificationCount.get()} carrier=$carrierUp lastCarrierAgeMs=$lastCarrierAge lastAppleLinkWord=${if(lastAppleLinkWord<0)"none" else "0x${java.lang.Long.toHexString(lastAppleLinkWord)}"} lastAppleLinkAgeMs=$lastAppleAge controlInterface=$controlInterface dataInterface=$dataInterface")
-        synchronized(readLock){synchronized(writeLock){
-            for(usbInterface in claimedInterfaces.asReversed())runCatching{connection.releaseInterface(usbInterface)}
-            connection.close()
-        }}
+        val finalWindow = synchronized(readLock) {
+            synchronized(writeLock) {
+                for(usbInterface in claimedInterfaces.asReversed())runCatching{connection.releaseInterface(usbInterface)}
+                connection.close()
+            }
+            bulkInTiming.take(ended = true)
+        }
+        reportBulkInTiming(finalWindow)
         earlyReceive.await()
         onDiagnostic("NCM closed native_reader_released=true")
     }
@@ -393,7 +412,7 @@ class NcmUsbBridge internal constructor(
         return frame
     }
 
-    private fun readChunk(timeoutMillis: Long): Int? {
+    private fun readChunk(timeoutMillis: Long, measureSteadyBulk: Boolean = false): Int? {
         // recv owns readLock for the whole transfer, including NTB reassembly.
         checkOpen()
         val tracing=!receivedFirstBlock
@@ -406,7 +425,20 @@ class NcmUsbBridge internal constructor(
             val n=NativeUsb.startupRead(ioDescriptor,inEndpoint.address,readBuffer,15000,receivePending,metrics)
             onDiagnostic("ncm startup receive result=$n submitted=${metrics[0]} polls=${metrics[1]} durationMs=${metrics[2]} cancelled=${metrics[3]} actualBytes=${metrics[4]} urbStatus=${metrics[5]}")
             if(n == -20001)NativeUsb.read(ioDescriptor,inEndpoint.address,readBuffer,500) else n
-        }else NativeUsb.read(ioDescriptor,inEndpoint.address,readBuffer,timeoutMillis.coerceIn(1,500).toInt())
+        }else{
+            val timeout = timeoutMillis.coerceIn(1,500).toInt()
+            if (tracing || !measureSteadyBulk) NativeUsb.read(ioDescriptor,inEndpoint.address,readBuffer,timeout)
+            else {
+                val start = System.nanoTime()
+                var result = -1
+                try {
+                    result = NativeUsb.read(ioDescriptor,inEndpoint.address,readBuffer,timeout)
+                    result
+                } finally {
+                    bulkInTiming.observe(start,System.nanoTime(),result)
+                }
+            }
+        }
         if(tracing)readWaitMs+=(System.nanoTime()-begin)/1000000
         if(length==0||length == -110){if(tracing)initialReadTimeouts++;return null}
         if(length<0)throw failSession("NCM native read errno=${-length}")

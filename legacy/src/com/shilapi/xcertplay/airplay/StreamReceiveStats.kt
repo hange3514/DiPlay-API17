@@ -31,6 +31,7 @@ internal class StreamReceiveStats(
     private var decryptBytes = 0L
     private var decryptSumNs = 0L
     private var maxDecryptNs = 0L
+    private var decryptOver33Ms = 0
     private var headerReceivedNs = 0L
     private var videoHeaderMaxNs = 0L
     private var videoBodyMaxNs = 0L
@@ -41,6 +42,9 @@ internal class StreamReceiveStats(
     private var senderGapMaxNs = 0L
     private var arrivalGapMaxNs = 0L
     private var deliveryJitterMaxNs = 0L
+    private var regularSenderPairs = 0
+    private var regularArrivalOver100Ms = 0
+    private var regularDeliveryJitterMaxNs = 0L
 
     fun reading() { readStart = nowNs() }
 
@@ -59,7 +63,13 @@ internal class StreamReceiveStats(
                 senderGapSamples++
                 senderGapMaxNs = maxOf(senderGapMaxNs, senderGap)
                 // Compare deltas only. Sender and receiver use different clocks.
-                deliveryJitterMaxNs = maxOf(deliveryJitterMaxNs, kotlin.math.abs(arrivalGap - senderGap))
+                val jitter = kotlin.math.abs(arrivalGap - senderGap)
+                deliveryJitterMaxNs = maxOf(deliveryJitterMaxNs, jitter)
+                if (senderGap <= 80_000_000L) {
+                    regularSenderPairs++
+                    if (arrivalGap >= 100_000_000L) regularArrivalOver100Ms++
+                    regularDeliveryJitterMaxNs = maxOf(regularDeliveryJitterMaxNs, jitter)
+                }
             }
         }
         lastVideoArrivalNs = arrivalNs
@@ -110,6 +120,7 @@ internal class StreamReceiveStats(
         decryptBytes += size
         decryptSumNs += durationNs
         maxDecryptNs = maxOf(maxDecryptNs, durationNs)
+        if (video && durationNs >= 33_000_000L) decryptOver33Ms++
     }
 
     fun processed() {
@@ -135,6 +146,7 @@ internal class StreamReceiveStats(
         decryptBytes = 0
         decryptSumNs = 0
         maxDecryptNs = 0
+        decryptOver33Ms = 0
         packets = 0
         bytes = 0
         maxReadNs = 0
@@ -156,6 +168,9 @@ internal class StreamReceiveStats(
         senderGapMaxNs = 0L
         arrivalGapMaxNs = 0L
         deliveryJitterMaxNs = 0L
+        regularSenderPairs = 0
+        regularArrivalOver100Ms = 0
+        regularDeliveryJitterMaxNs = 0L
     }
 
     private fun Int.toUnsignedLong(): Long = toLong() and 0xffff_ffffL
@@ -172,7 +187,10 @@ internal class StreamReceiveStats(
         return " receivedFrames=$videoFrames receivedFpsMilli=$fpsMilli senderGapSamples=$senderGapSamples" +
             " senderGapMaxMs=${senderGapMaxNs / 1_000_000} arrivalGapMaxMs=${arrivalGapMaxNs / 1_000_000}" +
             " deliveryJitterMaxMs=${deliveryJitterMaxNs / 1_000_000}" +
-            " headerReadMaxMs=${videoHeaderMaxNs / 1_000_000} bodyReadMaxMs=${videoBodyMaxNs / 1_000_000}"
+            " headerReadMaxMs=${videoHeaderMaxNs / 1_000_000} bodyReadMaxMs=${videoBodyMaxNs / 1_000_000}" +
+            " regularSenderPairs=$regularSenderPairs regularArrivalOver100Ms=$regularArrivalOver100Ms" +
+            " regularDeliveryJitterMaxMs=${regularDeliveryJitterMaxNs / 1_000_000}" +
+            " decryptSamples=$decryptSamples decryptOver33Ms=$decryptOver33Ms"
     }
 
     private companion object { const val LONG_READ_NS = 250_000_000L }

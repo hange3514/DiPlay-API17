@@ -75,7 +75,8 @@ final class CompatibilityEvidence {
 
     static boolean isAudio(String type) {
         return "ALSA_CAPTURE".equals(type) || "AUDIO_ROUTING".equals(type) || "CALL_AUDIO_ROUTE".equals(type)
-            || "CALL_OUTPUT_DIAG".equals(type) || "CALL_OEM_ROUTE".equals(type) || "NAVIGATION_AUDIO_ROUTE".equals(type)
+            || "CALL_OUTPUT_DIAG".equals(type) || "CALL_OEM_ROUTE".equals(type) || "CALL_MEDIA_RETURN".equals(type)
+            || "NAVIGATION_AUDIO_ROUTE".equals(type)
             || "AUDIO_SPEECH_PLAYOUT".equals(type)
             || "AUDIO_SPEECH_RECEIVE".equals(type) || "MICROPHONE_UPLINK".equals(type);
     }

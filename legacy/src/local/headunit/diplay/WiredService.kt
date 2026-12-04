@@ -19,6 +19,7 @@ import java.net.*
 import java.util.*
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.json.*
 
 /** API17-owned wired lifecycle; no BYD vehicle writes or wireless startup path. */
@@ -29,6 +30,7 @@ class WiredService:Service() {
   private const val SAME_ENUMERATION_PROBE_MS=250L
   private const val AIRPLAY_CONTROL_PORT=7000
   const val EXTRA_BENCHMARK_FPS="benchmark_fps"
+  const val EXTRA_NAVIGATION_WIDEBAND="navigation_wideband"
   private val mx9a0AvcDecoder by lazy {
    val name="OMX.Freescale.std.video_decoder.avc.v3.hw-based"
    runCatching {
@@ -41,8 +43,11 @@ class WiredService:Service() {
   @Volatile private var surface:Surface?=null
   @Volatile private var touchSurfaceGeneration=0L
   private var surfaceOwner:Any?=null
-  @JvmStatic @Synchronized fun attachSurface(owner:Any,value:Surface){
-   if(surfaceOwner===owner&&surface===value)return
+  @JvmStatic @JvmOverloads @Synchronized fun attachSurface(owner:Any,value:Surface,refreshAudioFocus:Boolean=false){
+   if(surfaceOwner===owner&&surface===value){
+    if(refreshAudioFocus)live?.sink?.routing?.foreground()
+    return
+   }
    val previousGeneration=touchSurfaceGeneration++
    val service=live
    if(surface!=null)service?.cancelTouchOnDetach(previousGeneration)
@@ -65,11 +70,17 @@ class WiredService:Service() {
   @JvmStatic fun currentConnectionId():String=live?.let{if(!it.closed)it.connectionId else ""}.orEmpty()
   @JvmStatic fun renderedVideoFrames():Long=live?.sink?.renderedVideoFrames?:0L
   @JvmStatic fun currentFps():Int=live?.selectedFps?:0
+   @JvmStatic fun currentNavigationWideband():Boolean=live?.let{!it.closed&&it.navigationWideband}==true
   @JvmStatic fun currentProjectionConfig():ProjectionConfig?=live?.takeIf{it.started&&!it.closed&&!it.failed.get()}?.projectionConfig
+ @JvmStatic fun recordStartupObservation(){
+  live?.takeIf{it.started&&!it.closed&&!it.videoReady}?.reportProjectionStartup("observed_before_video")
+ }
   @JvmStatic fun beginVideoCalibration(id:String):Boolean=live?.startCalibration(id)==true
   @JvmStatic fun finishVideoCalibration(id:String):VideoCalibration.Sample?=live?.finishCalibration(id)
   @JvmStatic fun cancelVideoCalibration(id:String){live?.cancelCalibration(id)}
   @JvmStatic fun isVideoReady():Boolean=live?.let{!it.closed&&it.videoReady}==true
+  @JvmStatic fun isVideoReady(connectionId:String):Boolean=
+   live?.let{!it.closed&&it.connectionId==connectionId&&it.videoReady}==true
   @Volatile private var live:WiredService?=null
   // Main-thread request state. AudioManager has no registration result.
   private var mediaButtonRegistrationRequested=false
@@ -209,6 +220,7 @@ class WiredService:Service() {
  private var started=false
  @Volatile private var connectionId=""
  private val bornAt=SystemClock.elapsedRealtime()
+ private val bornAtNanos=System.nanoTime()
  private val callAudioPhase=CallAudioPhase()
  private val startup=ConnectionTimings(bornAt)
  private var requestStartedAt=bornAt
@@ -219,6 +231,38 @@ class WiredService:Service() {
  private var vpnWaitMs=0L
  private fun timingReport()=JSONObject(startup.snapshot(SystemClock.elapsedRealtime())).put("requestedFps",selectedFps).put("usbStartupProfile",usbProfile).put("usbBatchId",usbBatchId).put("vpnWaitMs",vpnWaitMs).put("beforeServiceMs",(bornAt-requestStartedAt).coerceAtLeast(0))
  private fun reportStartup(outcome:String){try{MainActivity.record(this,"CONNECT_SUMMARY",timingReport().put("outcome",outcome).put("connection",connectionId))}catch(_:Exception){}}
+ private val projectionStartupMarks=LinkedHashMap<String,Long>()
+ @Volatile private var startupNcm:NcmUsbBridge?=null
+ private fun markProjectionStartup(name:String,atNanos:Long=System.nanoTime()){
+  synchronized(projectionStartupMarks){
+   if(!projectionStartupMarks.containsKey(name))projectionStartupMarks[name]=atNanos
+  }
+ }
+ private fun reportProjectionStartup(outcome:String){
+  if(connectionId.isEmpty())return
+  val marks=synchronized(projectionStartupMarks){LinkedHashMap(projectionStartupMarks)}
+  val ncm=startupNcm
+  ncm?.firstNcmBulkOutAcceptedAtNanos?.let{marks["ncmFirstWriteMs"]=it}
+  ncm?.ncmNetworkReadyAtNanos?.let{marks["ncmReadyMs"]=it}
+  val elapsedMs=(System.nanoTime()-bornAtNanos).coerceAtLeast(0)/1_000_000
+  val summary=marks.entries.joinToString(" ",prefix="eventType=projection_startup connection=$connectionId outcome=$outcome "){(name,stamp)->
+   "$name=${(stamp-bornAtNanos).coerceAtLeast(0)/1_000_000}"
+  }.trimEnd()
+  try{
+   MainActivity.record(this,"PROJECTION_STARTUP_TRACE",JSONObject().put("connection",connectionId)
+    .put("outcome",outcome).put("elapsedMs",elapsedMs).put("diagnosticSummary",summary))
+  }catch(_:Exception){}
+ }
+ private fun onScreenStartup(stage:ScreenStartup,atNanos:Long){
+  val name=when(stage){
+   ScreenStartup.LISTENING->"screenSetupMs"
+   ScreenStartup.TCP_ACCEPTED->"screenAcceptMs"
+   ScreenStartup.CONFIG->"screenConfigMs"
+   ScreenStartup.FIRST_BODY->"firstVideoBodyMs"
+   ScreenStartup.FIRST_PAYLOAD->"firstVideoPayloadMs"
+  }
+  markProjectionStartup(name,atNanos)
+ }
  private val failed=java.util.concurrent.atomic.AtomicBoolean(false)
  private val rawAirPlayFailureCount=java.util.concurrent.atomic.AtomicInteger()
  private val resourceLock=Any()
@@ -249,6 +293,7 @@ class WiredService:Service() {
  @Volatile private var authorization:UsbAuthorization?=null
  private var authorizationRequestSequence=0
  @Volatile private var videoReady=false
+ @Volatile private var navigationWideband=false
  @Volatile private var lastFailure:String?=null
  private var calibrationSession:AirPlaySession?=null // protected by resourceLock
  private fun startCalibration(id:String):Boolean=synchronized(resourceLock){
@@ -284,9 +329,11 @@ class WiredService:Service() {
  }}
  private val airplayTcpAccepted=java.util.concurrent.atomic.AtomicBoolean(false)
  private val watchdog=Executors.newSingleThreadScheduledExecutor()
+ private val pendingVideoUsbSample=AtomicReference<String?>()
  private val listener=object:AirPlaySessionListener {
   override fun onSessionActive(session:AirPlaySession){synchronized(resourceLock){
    if(closed||session.isClosed||!sessions.contains(session))return
+   markProjectionStartup("controlActiveMs")
    this@WiredService.session=session;sessionGeneration++;lastFailure=null;wiredStartWatchdog?.sessionActive();refreshMediaButtonOwner();if(!videoReady)phase("first_video");note("AIRPLAY_ACTIVE","CarPlay协议会话已建立，等待画面和声音")
   }}
   override fun onSessionEnded(session:AirPlaySession){synchronized(resourceLock){
@@ -297,6 +344,9 @@ class WiredService:Service() {
    else if(!closed&&wasActive){note("AIRPLAY_ENDED","手机会话已结束");runCatching{watchdog.schedule({synchronized(resourceLock){if(!closed&&sessionGeneration==endedGeneration&&this@WiredService.session==null)fail(IOException("session ended"),"airplay_session_ended")}},2,TimeUnit.SECONDS)}}
   }}
   override fun onCommand(session:AirPlaySession,type:String,params:Map<String,Any?>){if(type!="modesChanged")return;synchronized(resourceLock){if(closed||!sessions.contains(session)||(this@WiredService.session!=null&&this@WiredService.session!==session))return;sink?.speechMode(params)}}
+  override fun onMainScreenSetupFlushed(session:AirPlaySession,atNanos:Long){
+   markProjectionStartup("screenSetupFlushMs",atNanos)
+  }
   override fun onDebugLog(message:String){log("AIRPLAY",message)}
   override fun onTransportError(message:String){fail(IOException(message),"airplay_transport")}
   override fun onProtocolFailure(session:AirPlaySession,evidence:AirPlayFailureEvidence){
@@ -317,13 +367,44 @@ class WiredService:Service() {
   }
  }
  fun log(stage:String,text:String){if(text.startsWith("TRACE ")||stage=="CONTROL"&&text.startsWith("iap2 rx=")&&text.substringAfter("0x","").toIntOrNull(16)?.let{DiagnosticPolicy.skipFrame(it)}==true)return
+   if(stage=="MEDIA"&&text.startsWith("video_first_decoded_ns=")){
+    text.substringAfter('=').toLongOrNull()?.let{markProjectionStartup("firstDecodeOutputMs",it)}
+    return
+   }
   val metric=when {stage=="MEDIA"&&(text.startsWith("video_progress ")||text.startsWith("audio_progress ")||text.startsWith("audio_checkpoint "))->(if(text.startsWith("audio_checkpoint "))"audio_progress" else text.substringBefore(' '))+if(text.startsWith("audio_progress ")||text.startsWith("audio_checkpoint ")) ":"+text.substringAfter("role=").substringBefore(' ') else "";stage=="AIRPLAY"&&text.startsWith("audio_modes ")->"audio_modes";stage=="MEDIA"&&text.startsWith("microphone_")->"microphone";stage=="AIRPLAY"&&text.startsWith("Receive:")->text.substringBefore(" packets=").take(80);else->null}
   val videoWindow=(stage=="MEDIA"&&text.startsWith("video_progress eventType=video_render_window "))||
    (stage=="AIRPLAY"&&text.startsWith("Receive: video eventType=video_rx_window "))
   val detail=if(videoWindow)"$text requestedFps=$selectedFps" else text
   if(metric!=null&&(latestPerformance.containsKey(metric)||latestPerformance.size<12))latestPerformance[metric]="ageMs=${SystemClock.elapsedRealtime()-bornAt} "+detail.take(1200)
-  val eventType=if(stage=="MEDIA"&&text.startsWith("audio_call_prefill "))"CALL_PLAYOUT_BUFFER" else stage
-  try{MainActivity.record(this,eventType,JSONObject().put("detail",detail.take(1200)).put("connection",connectionId).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}catch(_:Exception){}}
+  val eventType=when{
+   stage=="MEDIA"&&text.startsWith("audio_call_prefill ")->"CALL_PLAYOUT_BUFFER"
+   stage=="MEDIA"&&text.startsWith("video_output_format eventType=video_output_format ")->"VIDEO_DECODER_FORMAT"
+   else->stage
+  }
+  try{
+   val record=JSONObject().put("detail",detail.take(1200)).put("connection",connectionId).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt)
+   if(videoWindow)record.put("width",projectionConfig.width).put("height",projectionConfig.height).put("requestedFps",selectedFps)
+   MainActivity.record(this,eventType,record)
+  }catch(_:Exception){}
+ }
+ private fun logNcm(text:String){
+  if(!text.startsWith("ncm_bulk_in eventType=video_usb_window ")){
+   log("NCM",text)
+   return
+  }
+  if(text.endsWith(" ended=true")){
+   pendingVideoUsbSample.getAndSet(null)?.let{log("NCM",it)}
+   log("NCM",text)
+   return
+  }
+  // recv() must return the available Ethernet frame before JSON/retention work.
+  if(pendingVideoUsbSample.getAndSet(text)!=null)return
+  try{
+   watchdog.execute{pendingVideoUsbSample.getAndSet(null)?.let{log("NCM",it)}}
+  }catch(_:RejectedExecutionException){
+   // close() can still flush the newest pending sample from the release worker.
+  }
+ }
  private fun note(stage:String,text:String,failureOrigin:String?=null){
   if(stage=="FAILED")lastFailure=text
   log(stage,text)
@@ -333,22 +414,25 @@ class WiredService:Service() {
   sendBroadcast(status)
  }
  private fun onFirstVideoFrame() {
+   val bufferAtNanos=System.nanoTime()
   synchronized(resourceLock){
    if(closed||failed.get()||videoReady)return
    videoReady=true
    activeDiagnosticStage="video_active"
+    markProjectionStartup("firstVideoBufferMs",bufferAtNanos)
    startup.firstFrame(SystemClock.elapsedRealtime())
   }
+   if(!closed)note("VIDEO_READY","已收到并解码CarPlay画面；按返回键显示控制面板")
   refreshMediaButtonOwner()
-  CrashEvidence.updateStage(this,connectionId,"video_active",usbLinked,true)
+  CrashEvidence.markVideoReady(this,connectionId,usbLinked)
   reportStartup("first_frame")
-  if(!closed)note("VIDEO_READY","已收到并解码CarPlay画面；按返回键显示控制面板")
+   reportProjectionStartup("first_frame")
  }
  private fun safeDiagnosticType(t:Throwable):String { val value=t.javaClass.simpleName.replace(Regex("[^A-Za-z0-9_]"),"").take(48);return value.ifEmpty{"Throwable"} }
  private fun recordFailure(e:Throwable,origin:String){try{var root=e;var count=0;while(root.cause!=null&&root.cause!==root&&count++<8)root=root.cause!!;MainActivity.record(this,"CONNECTION_FAILURE",JSONObject().put("origin",origin).put("phase",activeDiagnosticStage).put("errorType",safeDiagnosticType(e)).put("causeType",safeDiagnosticType(root)).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt).put("videoReady",videoReady).put("usbLinked",usbLinked).put("sessionCount",sessions.size).put("activeSession",session!=null).put("userlandNetworkOpen",userlandNetwork!=null).put("networkBackend","lwip_userland_ncm"))}catch(_:Throwable){}}
  private fun fail(e:Throwable,origin:String="connect_worker"){if(!closed&&failed.compareAndSet(false,true)){recordFailure(e,origin);var cause:Throwable?=e;val chain=ArrayList<String>();while(cause!=null&&chain.size<4){chain.add(cause.javaClass.simpleName+": "+(cause.message?:"connection failed").take(160));cause=cause.cause};note("FAILED",chain.joinToString(" → "),origin);shutdown()}}
  override fun onCreate(){
-  super.onCreate();live=this;audioObserver=OemAudioObserver(this);wheelControl=WheelControl(this,object:WheelControl.Sink {
+  super.onCreate();CallVolumeOptions.load(this);live=this;audioObserver=OemAudioObserver(this);wheelControl=WheelControl(this,object:WheelControl.Sink {
    override fun session():Any?=this@WiredService.session?.takeIf{!closed&&videoReady&&!it.isClosed}
    override fun send(token:Any,action:Int):Boolean {
     val current=this@WiredService.session
@@ -475,6 +559,9 @@ class WiredService:Service() {
   projectionConfig=ProjectionConfig.fromStartIntent(this,i)
   started=true
   CrashEvidence.begin(this,connectionId)
+  navigationWideband=NavigationSoundOptions.supported()&&
+   (if(i?.hasExtra(EXTRA_NAVIGATION_WIDEBAND)==true)i.getBooleanExtra(EXTRA_NAVIGATION_WIDEBAND,false)
+    else NavigationSoundOptions.wideband(this))
   val benchmarkFps=i?.getIntExtra(EXTRA_BENCHMARK_FPS,0)?:0
   selectedFps=if(benchmarkFps==0)PlaybackOptions.read(this) else PlaybackOptions.normalize(benchmarkFps)
   runCatching{MainActivity.record(this,"VIDEO_CONFIG",JSONObject()
@@ -762,7 +849,7 @@ class WiredService:Service() {
   val usbSession=us?:throw IOException("USBMUX打开失败");own(usbSession,"usbmux_usb")
   phase("ncm_open");val fn=NcmFunctionDiscovery.find(config)?:throw IOException("NCM功能缺失")
   val nc=usb.openDevice(phone)?:throw IOException("NCM USB打开失败")
-  val ncm=try{NcmUsbBridge.open(nc,fn,profile=usbProfile,probe=usbBatchId.isNotEmpty(),onDiagnostic={log("NCM",it)})}catch(e:Throwable){nc.close();throw e};own(ncm,"ncm_usb");ncm.startEarlyReceive();selectedUsbDevice=phone;usbLinked=true
+   val ncm=try{NcmUsbBridge.open(nc,fn,profile=usbProfile,probe=usbBatchId.isNotEmpty(),onDiagnostic=::logNcm)}catch(e:Throwable){nc.close();throw e};own(ncm,"ncm_usb");startupNcm=ncm;ncm.startEarlyReceive();selectedUsbDevice=phone;usbLinked=true
   phase("userland_ipv6_stack");log("NETWORK_BACKEND","backend=lwip_userland_ncm vpnUsed=false ipv4=false ipv6=true tcp=true udp=true mtu=1500 hostMacAvailable=${ncm.hostMac!=null}");val nativeReadyBeforeUse=ConnectionPrewarm.nativeReady();val nativeCrashFile=java.io.File(filesDir,"native-crash.txt");val nativeCapture=NativeIpStack.installCrashCapture(nativeCrashFile.absolutePath);NativeIpStack.setCrashStage("lwip_create_before");log("CONNECTION_PREWARM","at=native_before_create readyBeforeUse=$nativeReadyBeforeUse nativeStatus=${ConnectionPrewarm.nativePrewarmStatus()}");log("USERLAND_NETWORK","native crash capture armed=$nativeCapture")
   val mac=ncm.hostMac?:byteArrayOf(2,0,0,0,0,17);val macText=mac.joinToString(":"){"%02x".format(it.toInt() and 255)}
   val network=UserlandNcmNetwork(ncm,mac,{line->log(if(line.startsWith("NCM_OUT "))"NCM_WRITE_TIMING" else "USERLAND_NETWORK",line)},trackedTcpSynPort=AIRPLAY_CONTROL_PORT){fail(it,"userland_network")};own(network,"lwip_userland_network");val nativeStackStartAt=SystemClock.elapsedRealtime();var nativeStackStartResult="ready";try{network.start()}catch(error:Throwable){nativeStackStartResult="failed_${error.javaClass.simpleName.take(40)}";throw error}finally{log("CONNECTION_PREWARM","at=native_start_complete readyBeforeUse=$nativeReadyBeforeUse networkStartDurationMs=${SystemClock.elapsedRealtime()-nativeStackStartAt} result=$nativeStackStartResult")};if(usbProfile==UsbStartupProfile.DEFAULT)network.startNeighborWarmup();userlandNetwork=network
@@ -776,12 +863,62 @@ class WiredService:Service() {
   phase("mfi_identity");val auth=VerifiedMfiCache.get(this){log("MFI","challenge signed bytes=$it")}
   val identity=store.identity()
   // API17 has no per-app VPN routing. Only the USB link-local /64 is routed; no default/DNS routes.
-  phase("airplay_listener");val configAir=AirPlayConfig("DiPlay API17",macText,macText,"320.20",AirPlayDisplayConfig(projectionConfig.width,projectionConfig.height,fps=selectedFps),microphone=true)
+   phase("airplay_listener");val configAir=AirPlayConfig("DiPlay API17",macText,macText,"320.20",AirPlayDisplayConfig(projectionConfig.width,projectionConfig.height,fps=selectedFps),microphone=true,speechWithout8And16Khz=navigationWideband)
   val preferredDecoder=if(Build.VERSION.SDK_INT==17&&"freescale".equals(Build.MANUFACTURER,true)&&"mx9a0".equals(Build.MODEL,true))mx9a0AvcDecoder else null
-  val renderer=LegacyMedia(null,projectionConfig.width,projectionConfig.height,preferredDecoder,{log("MEDIA",it);if(it=="video_rendered_frames=1")onFirstVideoFrame()});renderer.onVideoFailure={fail(IOException("video decode failure",it),"video_decoder")};renderer.routing=AudioRouting(this,renderer);own(renderer,"media");synchronized(Companion){sink=renderer;renderer.setSurface(surface)}
-  val media=CarPlayMediaEngine(renderer,true);val pairings=store.pairings()
+  val renderer=LegacyMedia(null,projectionConfig.width,projectionConfig.height,preferredDecoder,{log("MEDIA",it);if(it=="video_rendered_frames=1")onFirstVideoFrame()})
+  renderer.callMediaConnection=connectionId
+  renderer.onVideoFailure={fail(IOException("video decode failure",it),"video_decoder")}
+  renderer.routing=AudioRouting(this,renderer)
+  own(renderer,"media")
+  synchronized(Companion){sink=renderer;renderer.setSurface(surface)}
+   val promptSetupSamples=java.util.concurrent.atomic.AtomicInteger()
+   val mediaSetupSamples=java.util.concurrent.atomic.AtomicInteger()
+   val audioSetupObserver:((Int,Long?,AudioFormat,Boolean)->Unit)?=
+    if(NavigationSoundOptions.supported()) { type,bits,format,keyReady ->
+     val kind=format.audioType
+     val sample=when(kind){
+      "default","alert","compatibility"->promptSetupSamples.getAndIncrement()<12
+      "media"->mediaSetupSamples.getAndIncrement()<4
+      else->false
+     }
+     if(sample){
+      val selected=bits?.let{"0x"+java.lang.Long.toHexString(it)}?:"absent"
+      val known=bits!=null&&AudioStreamCodec.recognizesFormatBits(bits)
+      val summary="phase=setup connection=$connectionId wideband=$navigationWideband type=$type kind=$kind "+
+       "codec=${format.codec} formatBits=$selected formatKnown=$known keyReady=$keyReady "+
+       "inputRate=${format.sampleRate} inputChannels=${format.channels}"
+      runCatching{MainActivity.record(this,"NAV_PLAYBACK_EVIDENCE",JSONObject().put("phase","setup").put("diagnosticSummary",summary))}
+     }
+    } else null
+    val media=CarPlayMediaEngine(renderer,true,onPrimaryScreenStartup=::onScreenStartup,onAudioSetup=audioSetupObserver);val pairings=store.pairings()
   val srv=LegacySockets.tcp(InetAddress.getByName("fe80::2"),AIRPLAY_CONTROL_PORT);own(Closeable{srv.close()},"airplay_listener");server=srv;log("NETWORK_LISTENER","service=airplay_control family=ipv6 localPort=${srv.localPort} backend=${if(LegacySockets.isUserlandActive())"lwip" else "android"}")
-  Thread({try{while(!closed){val socket=srv.accept();airplayTcpAccepted.set(true);log("AIRPLAY_ACCEPT","control TCP accepted");if(!videoReady){phase("airplay_handshake");note("AIRPLAY_HANDSHAKE","投屏通道已连通，正在建立音视频会话")};try{socket.tcpNoDelay=true;socket.keepAlive=true;if(closed){socket.close();break};if(sessions.size>=4){socket.close();continue};val s=AirPlaySession(socket,configAir,identity,pairings,auth,listener,media);val accepted=synchronized(resourceLock){if(closed)false else{sessions.add(s);s.start();true}};if(!accepted)s.close()}catch(e:Throwable){runCatching{socket.close()};throw e}}}catch(e:Throwable){if(!closed)fail(e,"airplay_accept")}},"legacy-airplay").start()
+   Thread({
+    try{
+     while(!closed){
+      val socket=srv.accept()
+      airplayTcpAccepted.set(true)
+      markProjectionStartup("controlAcceptMs")
+      try{
+       log("AIRPLAY_ACCEPT","control TCP accepted")
+       synchronized(this@WiredService){
+        if(!closed&&!videoReady){
+         phase("airplay_handshake")
+         note("AIRPLAY_HANDSHAKE","投屏通道已连通，正在建立音视频会话")
+        }
+       }
+       socket.tcpNoDelay=true
+       socket.keepAlive=true
+       if(closed){socket.close();break}
+       if(sessions.size>=4){socket.close();continue}
+       val s=AirPlaySession(socket,configAir,identity,pairings,auth,listener,media)
+       val accepted=synchronized(resourceLock){
+        if(closed)false else{sessions.add(s);s.start();true}
+       }
+       if(!accepted)s.close()
+      }catch(e:Throwable){runCatching{socket.close()};throw e}
+     }
+    }catch(e:Throwable){if(!closed)fail(e,"airplay_accept")}
+   },"legacy-airplay").start()
   phase("iap2_auth_and_phone_start");note("IAP2_AUTH","正在进行CarPlay认证；成功后手机应显示CarPlay画面")
   val endpoint=Iap2WiredCarPlayEndpoint(listOf("fe80::2"),srv.localPort,identity.publicKeyHex,configAir.sourceVersion,macText)
   val ident=Iap2IdentificationConfig("DiPlay API17","SongDM-MX9A0","Independent",store.hostId,"0.2","API17",IphoneCarPlayConfiguration.usbMuxInterface(config)!!.id,language="zh")
@@ -848,12 +985,18 @@ class WiredService:Service() {
    Iap2WiredControlClient.START_SESSION_AGAIN_PROGRESS->Unit
    "iap2 identification accepted"->{phase("mfi_authentication");note("IAP2_AUTH","\u6b63\u5728\u6821\u9a8c CarPlay \u8ba4\u8bc1")}
    "iap2 authentication accepted"->{phase("phone_availability");note("AUTH_COMPLETE","\u8ba4\u8bc1\u5b8c\u6210\uff0c\u7b49\u5f85 iPhone \u542f\u52a8 CarPlay")}
-   "iap2 tx=0x4301 carplay-start-session"->{if(!videoReady){phase("phone_projection_start");note("PHONE_START","\u6b63\u5728\u542f\u52a8 iPhone \u6295\u5c4f\u901a\u9053")}}
+    "iap2 tx=0x4301 carplay-start-session"->synchronized(this@WiredService){
+     if(!closed&&!videoReady&&!airplayTcpAccepted.get()){
+      phase("phone_projection_start");note("PHONE_START","\u6b63\u5728\u542f\u52a8 iPhone \u6295\u5c4f\u901a\u9053")
+     }
+    }
   }},onSessionStartPreparing={
    val firstAttempt=firstStartSentAt.get()==0L
    if(firstAttempt){
     val baseline=network.airPlayTcpEvidence()?.synCount?:-1L
-    if(firstStartSentAt.compareAndSet(0L,System.nanoTime())){
+     val queuedAtNanos=System.nanoTime()
+     if(firstStartSentAt.compareAndSet(0L,queuedAtNanos)){
+      markProjectionStartup("startQueueMs",queuedAtNanos)
      tcpSynBaseline.set(baseline)
      log("START_SESSION_RECOVERY","initial TCP SYN baseline captured before 0x4301 baseline=$baseline listenerPort=${srv.localPort}")
      startWatchdog.startSessionSent()
@@ -864,9 +1007,18 @@ class WiredService:Service() {
     startWatchdog.startSessionSentAgain()
    }
    log("START_SESSION_QUEUE","phase=begin attempt=${startSessionQueueAttempts.incrementAndGet()}")
-  },onSessionStartFlushed={firstStartFlushedAt.compareAndSet(0L,System.nanoTime())},onSessionStartSent={
-   val active=synchronized(resourceLock){if(closed)false else{WiredSessionMemory.started(phone.deviceName);true}}
-   if(active)network.startOutbound()
+   },onSessionStartFlushed={
+    val flushedAtNanos=System.nanoTime()
+    if(firstStartFlushedAt.compareAndSet(0L,flushedAtNanos)){
+     markProjectionStartup("startFlushMs",flushedAtNanos)
+     val active=synchronized(resourceLock){if(closed)false else{WiredSessionMemory.started(phone.deviceName);true}}
+     // The successful write is the earliest point at which the phone can use
+     // this link. Let queued TCP replies go before progress is logged or sent to the UI.
+     if(active){
+      markProjectionStartup("ncmOutboundStartMs")
+      network.startOutbound()
+     }
+    }
   },startSessionAgain=retryDecision)
   if(!closed&&controlResult.terminal==Iap2WiredControlTerminal.CARPLAY_UNAVAILABLE){
    log("CONTROL_END","terminal=carplay_unavailable stage=${controlResult.stage} sessions=${controlResult.carPlayStartSessionsSent}")
@@ -881,7 +1033,9 @@ class WiredService:Service() {
   refreshMediaButtonOwner()
   wiredStartWatchdog?.terminate();wiredStartWatchdog=null
   note("DISCONNECTED","CarPlay 已断开，正在释放连接");
-  reportStartup(if(videoReady)"released_after_video" else "ended_before_video");audioObserver?.close();wheelControl?.close();usbLinked=false;authorization?.result?.countDown();watchdog.shutdownNow();work.shutdownNow();input.shutdownNow()
+   reportStartup(if(videoReady)"released_after_video" else "ended_before_video")
+   if(!videoReady)reportProjectionStartup("ended_before_video")
+   audioObserver?.close();wheelControl?.close();usbLinked=false;authorization?.result?.countDown();watchdog.shutdownNow();work.shutdownNow();input.shutdownNow()
   log("RELEASE_BEGIN","handles=${owned.size} sessions=${sessions.size}")
   val pending=java.util.concurrent.atomic.AtomicBoolean(true)
   Handler(Looper.getMainLooper()).postDelayed({if(pending.get()){log("RELEASE_TIMEOUT","cleanup still running after 12 seconds");for((thread,stack) in Thread.getAllStackTraces())if(thread.name.startsWith("legacy-")||thread.name.startsWith("api17-")||thread.name.startsWith("ncm-"))log("RELEASE_TIMEOUT","thread=${thread.name} state=${thread.state} at=${stack.take(5).joinToString()}")}},12000)
@@ -891,6 +1045,7 @@ class WiredService:Service() {
     release("listener"){server?.close()}
     for(s in sessions)release("airplay"){s.close()};sessions.clear()
     for(h in owned.reversed())release(resourceNames[h]?:h.javaClass.simpleName){h.close()}
+    pendingVideoUsbSample.getAndSet(null)?.let{log("NCM",it)}
     LegacyUsb.clear()
    }finally{
     pending.set(false);cleanupCount.decrementAndGet();note("STOPPED",lastFailure?.let{"连接已释放：$it"}?:"连接已停止")

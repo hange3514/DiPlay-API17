@@ -14,6 +14,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 enum class VideoCodec { H264, H265 }
 
+enum class ScreenStartup { LISTENING, TCP_ACCEPTED, CONFIG, FIRST_BODY, FIRST_PAYLOAD }
+
 /**
  * Receives one CarPlay screen stream on a TCP data port.
  *
@@ -26,6 +28,7 @@ class ScreenStream(
     private val onDiagnostic: (String) -> Unit = {},
     private val bindAddress: InetAddress = local.headunit.diplay.LegacySockets.anyAddress(),
     private val streamType: Int = STREAM_TYPE_MAIN_SCREEN,
+    private val onStartup: (ScreenStartup, Long) -> Unit = { _, _ -> },
 ) : Closeable {
     interface Listener {
         fun onCodec(codec: VideoCodec) {}
@@ -42,7 +45,10 @@ class ScreenStream(
     private val closed = AtomicBoolean(false)
     private val notified = AtomicBoolean(false)
     private val frameCounter = AtomicLong(0)
-    private val firstFrameLogged = AtomicBoolean(false)
+    // Only the receive worker accesses the first-message markers.
+    private var firstBodyReceived = false
+    private var firstPayloadReceived = false
+    private var firstConfigReceived = false
     private var server: ServerSocket? = null
     private var socket: Socket? = null
     private var thread: Thread? = null
@@ -54,6 +60,7 @@ class ScreenStream(
         this.listener = listener
         val bound = local.headunit.diplay.LegacySockets.tcp(bindAddress)
         server = bound
+        startup(ScreenStartup.LISTENING)
         thread = local.headunit.diplay.MediaWorkers.start("airplay-screen") { accept(bound) }
         return bound.localPort
         } catch (failure: Throwable) { close(); throw failure }
@@ -73,10 +80,15 @@ class ScreenStream(
                 if (closed.get()) { safeClose(accepted); return }
                 socket = accepted
             }
+            startup(ScreenStartup.TCP_ACCEPTED)
             run(accepted)
         } catch (error: Exception) {
             ended(error)
         }
+    }
+
+    private fun startup(stage: ScreenStartup, atNanos: Long = System.nanoTime()) {
+        runCatching { onStartup(stage, atNanos) }
     }
 
     private fun ended(cause: Throwable?) {
@@ -119,6 +131,10 @@ class ScreenStream(
     private fun onMessage(header: ByteArray, body: ByteArray, stats: StreamReceiveStats, arrivalNanos: Long) {
         when (header[OPCODE_OFFSET].toInt() and 0xff) {
             OP_VIDEO_FRAME -> {
+                if (body.isNotEmpty() && !firstBodyReceived) {
+                    firstBodyReceived = true
+                    startup(ScreenStartup.FIRST_BODY, arrivalNanos)
+                }
                 val payload = if (body.size >= ScreenCodec.TAG_SIZE) {
                     val start = System.nanoTime()
                     ScreenCodec.decryptFrame(key, frameCounter.get(), header, body)
@@ -129,16 +145,22 @@ class ScreenStream(
                 } else {
                     body
                 }
-                if (payload.isNotEmpty() && firstFrameLogged.compareAndSet(false, true)) {
+                val frame = ScreenCodec.lengthPrefixedToAnnexB(payload)
+                if (!firstPayloadReceived && frame.isNotEmpty()) {
+                    firstPayloadReceived = true
+                    startup(ScreenStartup.FIRST_PAYLOAD)
                     runCatching { onDiagnostic("screen_video eventType=screen_first_payload payloadBytes=${payload.size}") }
                 }
-                val frame = ScreenCodec.lengthPrefixedToAnnexB(payload)
                 val senderNanos = ScreenCodec.senderNanos(header)
                 if (frame.isNotEmpty()) stats.videoFrame(senderNanos, arrivalNanos)
                 listener.onFrame(frame, senderNanos, arrivalNanos)
             }
             OP_VIDEO_CONFIG -> {
                 val (codec, codecData) = ScreenCodec.detectConfig(body)
+                if (!firstConfigReceived) {
+                    firstConfigReceived = true
+                    startup(ScreenStartup.CONFIG, arrivalNanos)
+                }
                 runCatching { onDiagnostic("screen_video eventType=screen_config codec=$codec payloadBytes=${codecData.size}") }
                 listener.onCodec(codec)
                 listener.onConfig(codecData)
