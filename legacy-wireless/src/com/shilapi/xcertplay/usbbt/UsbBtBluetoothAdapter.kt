@@ -11,7 +11,6 @@ import java.io.Closeable
 import java.io.IOException
 import java.util.ArrayDeque
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -28,6 +27,7 @@ class UsbBtBluetoothAdapter(
     private val bluetoothName: String,
     private val eirProfile: Int,
     private val outboundOnly: Boolean,
+    private val allowIap2ChannelFallback: Boolean,
     private val listener: Listener,
 ) : Closeable {
     interface Listener {
@@ -106,6 +106,8 @@ class UsbBtBluetoothAdapter(
     val scanEnableAccepted: Boolean get() = scanEnableWriteStatus == 0
     val controllerManufacturer: Int get() = info?.controllerManufacturer ?: -1
     val controllerHciVersion: Int get() = info?.controllerHciVersion ?: -1
+    val eirWriteStatus: Int get() = info?.eirWriteStatus ?: -1
+    val classOfDeviceWriteStatus: Int get() = info?.classOfDeviceWriteStatus ?: -1
     val realtekSetupSelected: Boolean get() = info?.realtekFirmwareSelected == true
 
     @Throws(IOException::class)
@@ -202,14 +204,14 @@ class UsbBtBluetoothAdapter(
      * outbound-only controller can accept a simultaneous incoming page from that peer alone.
      */
     @Throws(IOException::class, InterruptedException::class)
-    fun openRememberedRfcommStream(address: String, uuid: String): BlockingDuplexByteStream? = synchronized(outgoing) {
+    fun openRememberedRfcommStream(address: String): BlockingDuplexByteStream? = synchronized(outgoing) {
         val peer = address.uppercase(Locale.US)
         if (preferredCleanupFailed) throw IOException("Previous Bluetooth ACL release was not confirmed")
         if (!deferredPhoneConnections || (!outboundOnly && phoneConnectionsAllowed) ||
             links.isNotEmpty() || linkKeys?.load(peer) == null) return@synchronized null
         bondedOnlyPeer = peer
         try {
-            openRfcommStream(peer, uuid)
+            openRfcommStream(peer)
         } finally {
             bondedOnlyPeer = null
         }
@@ -275,23 +277,29 @@ class UsbBtBluetoothAdapter(
     }
 
     @Throws(IOException::class, InterruptedException::class)
-    fun openRfcommStream(address: String, uuid: String): BlockingDuplexByteStream = synchronized(outgoing) {
+    fun openRfcommStream(address: String): BlockingDuplexByteStream = synchronized(outgoing) {
         if (preferredCleanupFailed) throw IOException("Previous Bluetooth ACL release was not confirmed")
         val transport = readyTransport()
         val peerAddress = address.uppercase(Locale.US)
         val rawAddress = HciProtocol.encodeBdAddr(peerAddress) ?: throw IOException("Invalid Bluetooth address")
-        val service = try { UUID.fromString(uuid) } catch (failure: IllegalArgumentException) {
-            throw IOException("Invalid service UUID", failure)
-        }
         cancelInquiry()
         val remembered = bondedOnlyPeer == peerAddress
         val link = openAcl(transport, peerAddress, rawAddress, remembered)
         try {
-            val client = SdpClient(link.l2cap, link.handle, uuidBigEndian(service))
+            val client = SdpClient(link.l2cap, link.handle)
             val channel = try {
-                when (val result = client.findIap2RfcommChannel()) {
+                when (val result = client.findPhoneRfcommChannel()) {
                     is SdpClient.SdpResult.Ok -> result.value
-                    is SdpClient.SdpResult.Failed -> throw ConnectionFailure("outbound_sdp_failed", -1, result.reason)
+                    is SdpClient.SdpResult.Failed -> {
+                        if (!allowIap2ChannelFallback || !result.transportUnavailable || link.closed) {
+                            throw ConnectionFailure("outbound_sdp_failed", -1, result.reason)
+                        }
+                        // Known iPhone iAP2 channel from the Linux and USB Wi-Fi receiver paths.
+                        // RFCOMM is opened only after Bluetooth ACL encryption is verified below.
+                        UsbBtIdentity.IAP2_RFCOMM_CHANNEL.also {
+                            listener.onSecurityResult("iap2_rfcomm_channel_fallback", it, -1, "outbound_sdp_unavailable")
+                        }
+                    }
                     SdpClient.SdpResult.ServiceNotFound ->
                         throw ConnectionFailure("outbound_sdp_no_iap2_service", -1, "Peer reported no matching iAP2 service")
                 }
@@ -301,8 +309,12 @@ class UsbBtBluetoothAdapter(
             ensureEncrypted(transport, link)
             val bearer = when (val result = link.l2cap.connect(HciProtocol.L2CAP_PSM_RFCOMM)) {
                 is L2capLayer.L2capResult.Ok -> result.value
-                is L2capLayer.L2capResult.Failed ->
+                is L2capLayer.L2capResult.Failed -> {
+                    if (remembered && link.closed && !closed.get()) {
+                        throw ConnectionFailure("outbound_acl_closed_during_rfcomm", link.disconnectionReason, result.reason)
+                    }
                     throw ConnectionFailure("outbound_rfcomm_failed", -1, result.reason)
+                }
             }
             val rfcomm = RfcommLayer(link.l2cap, bearer)
             link.rfcomm = rfcomm
@@ -617,11 +629,7 @@ class UsbBtBluetoothAdapter(
 
     private fun registerIncoming(transport: UsbBtHci, link: Link) {
         val identity = UsbBtIdentity(bluetoothName)
-        val service = if (device.vendorId == 0x10d7 && device.productId == 0xb012 && eirProfile == 1) {
-            UsbBtIdentity.IAP2_ACCESSORY_UUID
-        } else {
-            UsbBtIdentity.IAP2_IPHONE_UUID
-        }
+        val service = UsbBtIdentity.incomingServiceUuid(eirProfile)
         link.l2cap.registerSdpServer(listOf(SdpCodec.iap2Record(identity.iap2RfcommChannel, "iAP2 Wireless", service)))
         link.l2cap.registerService(HciProtocol.L2CAP_PSM_RFCOMM) { channel ->
             val rfcomm = RfcommLayer(link.l2cap, channel, initiator = false, allowedServerChannel = identity.iap2RfcommChannel)
@@ -746,7 +754,6 @@ class UsbBtBluetoothAdapter(
 
     companion object {
         private const val TAG = "UsbBtBluetoothAdapter"
-        const val PHONE_IAP2_UUID = "02030302-1d19-415f-86f2-22a2106a0a77"
     }
 }
 

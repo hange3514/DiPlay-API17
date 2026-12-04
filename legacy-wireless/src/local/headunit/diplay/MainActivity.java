@@ -9,7 +9,7 @@ public class MainActivity extends Activity {
  static final String PREF_BLUETOOTH_NAME="bluetooth_name",PREF_BT_EIR_PROFILE="bluetooth_eir_profile";static final String DEFAULT_BLUETOOTH_NAME="SG24";static final long CONNECT_QUEUE_TIMEOUT_MS=20000;
  static boolean isValidBluetoothName(String value){if(value==null)return false;String name=value.trim();if(name.length()==0)return false;int bytes=0;for(int i=0;i<name.length();i++){char c=name.charAt(i);if(Character.isISOControl(c)||(c>=0xd800&&c<=0xdfff))return false;bytes+=c<=0x7f?1:c<=0x7ff?2:3;if(bytes>32)return false;}return true;}
  static String bluetoothName(Context context){String value=context.getSharedPreferences("hybrid_settings",MODE_PRIVATE).getString(PREF_BLUETOOTH_NAME,DEFAULT_BLUETOOTH_NAME);if("DiPlay Hybrid".equals(value))value=DEFAULT_BLUETOOTH_NAME;return isValidBluetoothName(value)?value.trim():DEFAULT_BLUETOOTH_NAME;}
- static int bluetoothEirProfile(Context context){return context.getSharedPreferences("hybrid_settings",MODE_PRIVATE).getInt(PREF_BT_EIR_PROFILE,0)==1?1:0;}
+ static int bluetoothEirProfile(Context context,boolean carPlayDefault){return context.getSharedPreferences("hybrid_settings",MODE_PRIVATE).getInt(PREF_BT_EIR_PROFILE,carPlayDefault?1:0)==1?1:0;}
  static final String PREF_USB_BT_PEER = "usb_bt_remembered_peer";
  static final String EXTRA_RESELECT_PHONE = "reselect_phone";
  static final String EXTRA_FORCE_SOFTAP = "force_softap";
@@ -134,7 +134,9 @@ public class MainActivity extends Activity {
  private Button hotspotSettingsButton;
  private static final String FRAME_RATE_ACTION = "画面帧率";
  private Button frameRateButton;
- private AlertDialog frameRateDialog;
+ private AlertDialog frameRateDialog, callPlaybackDialog;
+ private static final String CALL_VOLUME_ACTION = "通话音量补偿";
+ private Button callPlaybackButton;
  private final VideoCalibrationPanel videoCalibration = new VideoCalibrationPanel(this);
  private ProjectionTouchInput projectionTouch;
  private enum UsbBtPermissionOperation { CONNECT, CANCELLED }
@@ -221,7 +223,9 @@ public class MainActivity extends Activity {
   button(root,"提交日志",new Runnable(){public void run(){CompatibilityTools.open(MainActivity.this);}});
   frameRateButton=button(root,FRAME_RATE_ACTION,new Runnable(){public void run(){showFrameRateDialog();}});
   button(root,SWITCH_PHONE_ACTION,new Runnable(){public void run(){requestPhoneSwitch();}});
+  callPlaybackButton=button(root,CALL_VOLUME_ACTION,new Runnable(){public void run(){showCallPlaybackDialog();}});
   updateFrameRateButton();
+  updateCallPlaybackButton();
   TextView footer=new TextView(this);footer.setText("\u6295\u5c4f\u65f6\u6309\u8fd4\u56de\u952e\u6253\u5f00\u63a7\u5236\u9762\u677f");footer.setTextSize(11);footer.setTextColor(0xff71869b);footer.setPadding(0,dp(18),0,dp(4));root.addView(footer);
   ProjectionConfig activeProjection=WiredService.currentProjectionConfig();
   preview=new ProjectionSurface(this,activeProjection==null?ProjectionConfig.detect(this):activeProjection);
@@ -755,6 +759,69 @@ public class MainActivity extends Activity {
   frameRateButton.setText(FRAME_RATE_ACTION + " " + PlaybackOptions.read(this) + " FPS");
  }
 
+ private void updateCallPlaybackButton() {
+  int saved = CallVolumeOptions.read(this);
+  callPlaybackButton.setText(CALL_VOLUME_ACTION + " · " + CallVolumeOptions.format(saved));
+ }
+
+ private void showCallPlaybackDialog() {
+  LinearLayout content = new LinearLayout(this);
+  content.setOrientation(LinearLayout.VERTICAL);
+  content.setPadding(dp(24), dp(8), dp(24), dp(4));
+
+  TextView explanation = new TextView(this);
+  explanation.setText("宋DM以车机当前媒体音量为基准。这里只调整 CarPlay 通话播放音量，0 dB 表示不补偿。");
+  content.addView(explanation);
+
+  final TextView value = new TextView(this);
+  value.setGravity(Gravity.CENTER_HORIZONTAL);
+  value.setTextSize(22);
+  value.setPadding(0, dp(14), 0, dp(4));
+  content.addView(value);
+
+  final SeekBar slider = new SeekBar(this);
+  slider.setMax(CallDownlinkGain.MAX_DB - CallDownlinkGain.MIN_DB);
+  int saved = CallVolumeOptions.read(this);
+  slider.setProgress(saved - CallDownlinkGain.MIN_DB);
+  slider.setContentDescription(CALL_VOLUME_ACTION);
+  value.setText(CallVolumeOptions.format(saved));
+  slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+   public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+    value.setText(CallVolumeOptions.format(CallDownlinkGain.MIN_DB + progress));
+   }
+   public void onStartTrackingTouch(SeekBar bar) {}
+   public void onStopTrackingTouch(SeekBar bar) {}
+  });
+  content.addView(slider);
+
+  callPlaybackDialog = new AlertDialog.Builder(this)
+      .setTitle(CALL_VOLUME_ACTION)
+      .setView(content)
+      .setNegativeButton("取消", null)
+      .setNeutralButton("恢复 0 dB", null)
+      .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+       public void onClick(DialogInterface dialog, int which) {
+        if (closed) return;
+        int selected = CallDownlinkGain.MIN_DB + slider.getProgress();
+        CallVolumeOptions.save(MainActivity.this, selected);
+        updateCallPlaybackButton();
+        showOperation(CALL_VOLUME_ACTION + "已保存为 " + CallVolumeOptions.format(selected) + "。");
+       }
+      }).create();
+  maintenance = true;
+  callPlaybackDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+   public void onDismiss(DialogInterface dialog) {
+    callPlaybackDialog = null;
+    maintenance = false;
+    if (!closed && connectPending) scheduleConnection(0);
+   }
+  });
+  callPlaybackDialog.show();
+  callPlaybackDialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
+   public void onClick(View view) { slider.setProgress(CallDownlinkGain.DEFAULT_DB - CallDownlinkGain.MIN_DB); }
+  });
+ }
+
  private void showFrameRateDialog() {
   final int[] rates = PlaybackOptions.rates();
   final int current = PlaybackOptions.read(this);
@@ -846,7 +913,8 @@ public class MainActivity extends Activity {
      return;
     }
     if (connecting && !SWITCH_PHONE_ACTION.equals(label)
-        && !(videoReady && ("提交日志".equals(label) || FRAME_RATE_ACTION.equals(label)))) {
+        && !(videoReady && ("提交日志".equals(label) || FRAME_RATE_ACTION.equals(label)
+            || CALL_VOLUME_ACTION.equals(label)))) {
      showOperation("请先停止连接再操作");
      return;
     }
@@ -1184,13 +1252,13 @@ public class MainActivity extends Activity {
   if(canReselectPhone){
    new AlertDialog.Builder(this)
        .setTitle("连接 iPhone")
-       .setMessage("上次未能连上这台 iPhone。可以继续用原记录重试，或搜索并选择其他手机。")
+       .setMessage("可以用现有记录重试，也可以重新选择同一台 iPhone，确认本次投屏使用的手机。")
        .setPositiveButton("重试",new DialogInterface.OnClickListener(){
         public void onClick(DialogInterface dialog,int which){
          checkWifiSetup(WifiPurpose.CONNECT);
         }
        })
-       .setNeutralButton("搜索其他手机",new DialogInterface.OnClickListener(){
+       .setNeutralButton("重新选择手机",new DialogInterface.OnClickListener(){
         public void onClick(DialogInterface dialog,int which){
          requestPhoneSwitch();
         }
@@ -1583,7 +1651,8 @@ public class MainActivity extends Activity {
     String detail=message.substring(WIFI_REVIEW_FAILURE.length()).split(" → ",2)[0];
     showOperation(detail+" 点击「连接」可检查后重试。");
    }else{
-    showOperation(canReselectPhone?"未能连接已保存的 iPhone。点击「连接」可重试或重新选择。":connectionFailureSummary(message));
+    String phoneError=canReselectPhone?message.substring("IOException: BT_RESELECT_PHONE ".length()).split(" → ",2)[0]:null;
+    showOperation(canReselectPhone?phoneError+" 点击「连接」可重试或重新选择。":connectionFailureSummary(message));
    }
   }else if("DISCONNECTED".equals(stage)){
    status.setText("连接已断开");
@@ -1599,5 +1668,5 @@ public class MainActivity extends Activity {
  static JSONArray snapshot(Context c)throws Exception{return DiagnosticLog.snapshot(c);}
  static void acknowledge(Context c,JSONArray rows)throws Exception{DiagnosticLog.acknowledge(c,rows);}
  String asset(String name)throws Exception{BufferedReader r=new BufferedReader(new InputStreamReader(getAssets().open(name),"UTF-8"));try{return r.readLine().trim();}finally{r.close();}}
-  public void onDestroy(){if(connectPending&&!connecting)recordAutoConnectDecision("queue_cancelled","activity_destroyed",null,0);closed=true;videoCalibration.destroy();if(frameRateDialog!=null)frameRateDialog.dismiss();clearRuntimeReconnect();clearHotspotRecovery();OnlineUpdate.cancel(this);cancelUsbBtPeerChoice();startupBuilding=false;connectPending=false;connectPendingSince=0;uiHandler.removeCallbacksAndMessages(null);if(preview!=null)WiredService.detachSurface(this);if(active==this)active=null;if(portReceiverRegistered)try{unregisterReceiver(portStatus);}catch(Exception ignored){}clearUsbBluetoothPermission();authorizedUsbBtDevice=null;worker.shutdown();super.onDestroy();}
+  public void onDestroy(){if(connectPending&&!connecting)recordAutoConnectDecision("queue_cancelled","activity_destroyed",null,0);closed=true;videoCalibration.destroy();if(frameRateDialog!=null)frameRateDialog.dismiss();if(callPlaybackDialog!=null)callPlaybackDialog.dismiss();clearRuntimeReconnect();clearHotspotRecovery();OnlineUpdate.cancel(this);cancelUsbBtPeerChoice();startupBuilding=false;connectPending=false;connectPendingSince=0;uiHandler.removeCallbacksAndMessages(null);if(preview!=null)WiredService.detachSurface(this);if(active==this)active=null;if(portReceiverRegistered)try{unregisterReceiver(portStatus);}catch(Exception ignored){}clearUsbBluetoothPermission();authorizedUsbBtDevice=null;worker.shutdown();super.onDestroy();}
 }

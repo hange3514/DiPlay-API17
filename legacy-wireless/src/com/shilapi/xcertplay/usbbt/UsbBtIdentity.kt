@@ -35,7 +35,11 @@ data class UsbBtIdentity(
 
         val IAP2_ACCESSORY_UUID: UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacaff")
         val IAP2_IPHONE_UUID: UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacafe")
+        val LEGACY_IAP2_IPHONE_UUID: UUID = UUID.fromString("02030302-1d19-415f-86f2-22a2106a0a77")
         val CARPLAY_UUID: UUID = UUID.fromString("ec884348-cd41-40a2-9727-575d50bf1fd3")
+
+        fun incomingServiceUuid(eirProfile: Int): UUID =
+            if (eirProfile == 1) IAP2_ACCESSORY_UUID else IAP2_IPHONE_UUID
 
         const val EIR_INCOMPLETE_16_BIT_UUIDS = 2
         const val EIR_COMPLETE_16_BIT_UUIDS = 3

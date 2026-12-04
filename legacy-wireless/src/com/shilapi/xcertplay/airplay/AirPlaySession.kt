@@ -68,10 +68,13 @@ data class AirPlayFailureEvidence(
     val peerSourceVersion: String,
 )
 
+enum class ProjectionRequest { ENDPOINT_SETUP, STREAM_SETUP, RECORD }
+
 /** Session lifecycle and command callbacks for the driver/UI layer. */
 interface AirPlaySessionListener {
     fun onTcpAccepted(event: AirPlayTcpAccepted) {}
     fun claimProjection(session: AirPlaySession): Boolean = true
+    fun claimProjection(session: AirPlaySession, request: ProjectionRequest): Boolean = claimProjection(session)
     fun onSessionActive(session: AirPlaySession) {}
     fun onSessionEnded(session: AirPlaySession) {}
     fun onVideoFrameRendered(session: AirPlaySession) {}
@@ -248,6 +251,11 @@ class AirPlaySession(
     internal val remoteAddress: InetAddress?
         get() = (socket.remoteSocketAddress as? InetSocketAddress)?.address
     val controllerId: String? get() = pairVerify.verifiedControllerId
+    internal val controllerKeyId: String? get() = pairVerify.verifiedControllerKeyFingerprint
+    internal val controllerVerification get() = pairVerify.verification
+    // Only the control reader writes this flag, from its projection callback.
+    internal var closeAfterRejectedProjection = false
+    internal var negotiationOrdinal = 0
     val sharedSecret: ByteArray? get() = pairVerify.shared?.copyOf()
     val videoInCar: Boolean get() = config.videoInCar
     private val videoPlaybackAvailability = VideoPlaybackAvailability { allowed ->
@@ -744,6 +752,11 @@ class AirPlaySession(
                     if (successful && (request.method == "SETUP" || request.method == "RECORD")) fullTeardown = false
                     val wireResponse = cipher?.encrypt(wire) ?: wire
                     controlSocketIo { output.write(wireResponse) }
+                    if (response.status == 503 && closeAfterRejectedProjection) {
+                        controlSocketIo { output.flush() }
+                        closeReason = "projection_claim_rejected"
+                        return
+                    }
                     if (request.method == "SETUP") {
                         // A later SETUP can arrive in the same read. Publish or discard this
                         // request's prepared tunnel before processing the next request.
@@ -798,7 +811,7 @@ class AirPlaySession(
         when (request.method) {
             "SETUP" -> return handleSetup(request)
             "RECORD" -> {
-                if (!listener.claimProjection(this)) return RtspMessage.Response(status = 503)
+                if (!listener.claimProjection(this, ProjectionRequest.RECORD)) return RtspMessage.Response(status = 503)
                 reportStartup(StartupStage.RECORD_RECEIVED)
                 return RtspMessage.Response(status = 200)
             }
@@ -921,7 +934,7 @@ class AirPlaySession(
         debugLog("airplay SETUP keys=${dict.keys.sorted()}")
         val streams = dict["streams"] as? List<*>
         if (streams != null) {
-            if (!listener.claimProjection(this)) return RtspMessage.Response(status = 503)
+            if (!listener.claimProjection(this, ProjectionRequest.STREAM_SETUP)) return RtspMessage.Response(status = 503)
             val responseStreams = handleStreams(streams)
             debugLog("airplay SETUP response streams=$responseStreams")
             val body = BplistCodec.encode(linkedMapOf("streams" to responseStreams))
@@ -946,7 +959,7 @@ class AirPlaySession(
 
         val peerTimingPort = long(dict["timingPort"])?.toInt() ?: 0
         if (peerTimingPort !in 0..65535) return RtspMessage.Response(status = 400)
-        if (!listener.claimProjection(this)) return RtspMessage.Response(status = 503)
+        if (!listener.claimProjection(this, ProjectionRequest.ENDPOINT_SETUP)) return RtspMessage.Response(status = 503)
         val response = synchronized(endpointLock) {
             check(!closed.get()) { "AirPlay session is closing" }
             val endpoints = linkedMapOf<String, Any?>(

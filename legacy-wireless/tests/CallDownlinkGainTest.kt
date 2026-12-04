@@ -1,101 +1,102 @@
 package local.headunit.diplay
 
-import org.junit.Assert.*
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CallDownlinkGainTest {
-    @Test fun liftsQuietSpeechWithinSixDecibels() {
-        val gain = CallDownlinkGain(32000, 1)
-        var output = ByteArray(0)
-        repeat(30) {
-            output = pcm(640, 1200)
-            gain.apply(output)
-        }
-        assertTrue(sample(output, 639) in 2300..2400)
-    }
-
-    @Test fun leavesLoudSignalAndFullScalePeaksIntactAfterQuietSpeech() {
-        val gain = CallDownlinkGain(32000, 1)
-        repeat(30) { gain.apply(pcm(640, 1200)) }
-        val loud = pcm(640, 20000)
-        putSample(loud, 13, -32768)
-        putSample(loud, 300, 32767)
-        val before = loud.copyOf()
-        gain.apply(loud)
-        assertArrayEquals(before, loud)
-    }
-
-    @Test fun onePeakLimitsGainInBothStereoChannels() {
+    @Test fun zeroDbPreservesTheOriginalPcm() {
         val gain = CallDownlinkGain(48000, 2)
-        repeat(30) { gain.apply(pcm(960 * 2, 900)) }
-        val stereo = pcm(960 * 2, 900)
-        putSample(stereo, 25, -24000)
-        gain.apply(stereo)
-        assertEquals(sample(stereo, 0), sample(stereo, 1))
-        assertTrue(sample(stereo, 0) in 900..1107)
-        assertTrue(sample(stereo, 25) in -29490..-24000)
+        val pcm = pcm(960, 167)
+        putSample(pcm, 1, -32768)
+        putSample(pcm, 2, 32767)
+        val original = pcm.copyOf()
+
+        gain.apply(pcm, CallDownlinkGain.DEFAULT_DB)
+
+        assertArrayEquals(original, pcm)
+        assertTrue(gain.summary().contains("callGainAppliedPercent=100"))
     }
 
-    @Test fun silenceAndVeryLowNoiseAreNotBoostedOnANewCall() {
-        val gain = CallDownlinkGain(32000, 1)
-        val silence = pcm(640, 0)
-        val noise = pcm(640, 20)
-        gain.apply(silence)
-        gain.apply(noise)
-        assertArrayEquals(pcm(640, 0), silence)
-        assertArrayEquals(pcm(640, 20), noise)
-    }
+    @Test fun signedDecibelsScaleQuietPcmLinearly() {
+        val levels = listOf(-12 to 251, -6 to 501, -1 to 891, 1 to 1122, 6 to 1995, 12 to 3981)
+        for ((offset, target) in levels) {
+            val gain = CallDownlinkGain(32000, 1)
+            val pcm = pcm(640, 1000)
+            putSample(pcm, 0, -1000)
 
-    @Test fun nearSilenceRemainsUnchangedAfterGainHasRisen() {
-        val gain = CallDownlinkGain(32000, 1)
-        repeat(30) { gain.apply(pcm(640, 1200)) }
-        val quiet = pcm(640, 160)
+            gain.apply(pcm, offset)
 
-        gain.apply(quiet)
-
-        assertArrayEquals(pcm(640, 160), quiet)
-        assertTrue(gain.summary().contains("callSpeechInputRms=1200"))
-    }
-
-    @Test fun loudPeakDoesNotTakeAwayGainForTheWholeLongPacket() {
-        val gain = CallDownlinkGain(32000, 1)
-        repeat(30) { gain.apply(pcm(640, 1200)) }
-        val packet = pcm(3840, 1200)
-        putSample(packet, 5, -32768)
-
-        gain.apply(packet)
-
-        assertEquals(-32768, sample(packet, 5))
-        assertTrue(sample(packet, 3839) in 1900..2400)
-    }
-
-    @Test fun stableSpeechEnvelopeDoesNotChaseAlternatingSyllables() {
-        val gain = CallDownlinkGain(32000, 1)
-        repeat(100) {
-            gain.apply(pcm(320, 1600))
-            gain.apply(pcm(320, 2750))
+            assertEquals(target, sample(pcm, 639))
+            assertTrue(sample(pcm, 0) in -target - 1..-target + 1)
+            assertTrue(gain.summary().contains("callGainOffsetDb=$offset"))
         }
-        val low = pcm(320, 1600)
-        val high = pcm(320, 2750)
-        gain.apply(low)
-        gain.apply(high)
-
-        val lowGain = sample(low, 319) / 1600f
-        val highGain = sample(high, 319) / 2750f
-        assertTrue(lowGain in 1.6f..1.95f)
-        assertEquals(lowGain, highGain, 0.05f)
     }
 
-    @Test fun gainRisesAtTheSamePaceForDifferentPacketDurations() {
-        val short = CallDownlinkGain(32000, 1)
-        val long = CallDownlinkGain(32000, 1)
-        val longPacket = pcm(3840, 1400)
-        val shortPackets = List(48) { pcm(80, 1400) }
+    @Test fun gainIsClampedToTheSliderLimits() {
+        val low = pcm(640, 1000)
+        val high = pcm(640, 1000)
+        CallDownlinkGain(32000, 1).apply(low, Int.MIN_VALUE)
+        CallDownlinkGain(32000, 1).apply(high, Int.MAX_VALUE)
 
-        long.apply(longPacket)
-        shortPackets.forEach(short::apply)
+        assertEquals(251, sample(low, 639))
+        assertEquals(3981, sample(high, 639))
+    }
 
-        assertEquals(sample(longPacket, 3839).toDouble(), sample(shortPackets.last(), 79).toDouble(), 2.0)
+    @Test fun highPeaksLimitBothStereoChannelsTogether() {
+        val gain = CallDownlinkGain(48000, 2)
+        val pcm = pcm(960, 900)
+        putSample(pcm, 25, -24000)
+
+        gain.apply(pcm, 12)
+
+        assertEquals(sample(pcm, 0), sample(pcm, 1))
+        assertTrue(sample(pcm, 0) in 1105..1107)
+        assertTrue(sample(pcm, 25) in -29490..-29489)
+        assertTrue(gain.summary().contains("callGainLimitedBlocks=1"))
+    }
+
+    @Test fun fullScaleSamplesRemainIntactWhenAnOffsetCannotBeApplied() {
+        val gain = CallDownlinkGain(32000, 1)
+        gain.apply(pcm(640, 1000), 12)
+        val pcm = pcm(640, 1000)
+        putSample(pcm, 13, -32768)
+        putSample(pcm, 300, 32767)
+        val original = pcm.copyOf()
+
+        gain.apply(pcm, 12)
+
+        assertArrayEquals(original, pcm)
+    }
+
+    @Test fun savedGainChangesRampAndReturnToUnity() {
+        val gain = CallDownlinkGain(32000, 1)
+        gain.apply(pcm(640, 1000), 0)
+        val raised = pcm(640, 1000)
+        gain.apply(raised, 6)
+        assertTrue(sample(raised, 0) in 1001..1100)
+        assertEquals(1995, sample(raised, 319))
+        assertEquals(1995, sample(raised, 639))
+
+        val restored = pcm(640, 1000)
+        gain.apply(restored, 0)
+        assertTrue(sample(restored, 0) in 1900..1994)
+        assertEquals(1000, sample(restored, 319))
+        assertEquals(1000, sample(restored, 639))
+        val neutral = pcm(640, 1000)
+        gain.apply(neutral, 0)
+        assertArrayEquals(pcm(640, 1000), neutral)
+    }
+
+    @Test fun incompleteStereoFramesAreLeftAlone() {
+        val gain = CallDownlinkGain(48000, 2)
+        val pcm = pcm(3, 1000)
+        val original = pcm.copyOf()
+
+        gain.apply(pcm, 12)
+
+        assertArrayEquals(original, pcm)
     }
 
     private fun pcm(samples: Int, value: Int): ByteArray =

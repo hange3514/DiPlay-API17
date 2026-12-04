@@ -404,22 +404,54 @@ class WiredService:Service() {
  private val unavailablePhones=LinkedHashSet<String>() // initialized and filled by the connect worker
  private var continuingPhoneSelection=false
  private var phoneForAlternateRetry:String?=null // used only before the first projection
- private var previousAirPlayControllerIgnored=false // protected by resourceLock
+ private var expectedControllerKey:String?=null
+ private var otherControllerKeys=emptySet<String>()
+ private var airPlayCandidateOrdinal=0 // protected by resourceLock
+ private val gateEvidenceCounts=HashMap<String,Int>() // protected by resourceLock
+ private var bindingAliasLogged=false // protected by resourceLock
+ private var identityFailure:WirelessPhoneReconnect.ControllerDecision?=null // protected by resourceLock
 
  private fun peerControllerKey(verifiedKey:String,address:String)="$verifiedKey.peer.${address.uppercase(Locale.US)}.controller"
 
- private fun matchesAirPlayController(current:AirPlaySession):Boolean =
-  WirelessPhoneReconnect.matchesAirPlayController(current.controllerId,expectedAirPlayController,otherAirPlayControllers)
+ private fun controllerDecision(current:AirPlaySession):WirelessPhoneReconnect.ControllerDecision =
+  WirelessPhoneReconnect.controllerDecision(current.controllerId,current.controllerKeyId,
+   expectedAirPlayController,expectedControllerKey,otherAirPlayControllers,otherControllerKeys)
+
+ private fun gateEvidence(current:AirPlaySession,request:ProjectionRequest,reason:String,status:Int){
+  val count=gateEvidenceCounts[reason]?:0
+  if(count>=2)return
+  gateEvidenceCounts[reason]=count+1
+  try{
+   MainActivity.record(this,"HYBRID_AIRPLAY_GATE",JSONObject()
+    .put("stage",request.name.lowercase(Locale.US)).put("decision",reason).put("resultCode",status)
+    .put("attempt",current.negotiationOrdinal).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt)
+    .put("diagnosticSummary","pairVerify=${current.controllerVerification.name.lowercase(Locale.US)} "+
+     "bluetoothVerified=$runtimePeerVerified expectedPresent=${expectedAirPlayController!=null} "+
+     "trustedKeyPresent=${expectedControllerKey!=null} recovery=${wifiRecovery!=null}"))
+  }catch(_:Exception){}
+ }
+
+ private fun identityRepairFailure(cause:IOException):IOException = when(identityFailure){
+  WirelessPhoneReconnect.ControllerDecision.UNVERIFIED ->
+   IOException("BT_RESELECT_PHONE iPhone 未完成 AirPlay 配对验证。若手机仍保存此车机，可在「设置 → 通用 → CarPlay 车载」忽略这辆车，再选择「更换 iPhone」并确认授权。",cause)
+  WirelessPhoneReconnect.ControllerDecision.OTHER_PHONE ->
+   IOException("BT_RESELECT_PHONE 投屏请求来自另一台已配对的 iPhone。请用「更换 iPhone」选中当前要连接的手机。",cause)
+  WirelessPhoneReconnect.ControllerDecision.SAVED_BINDING_MISMATCH ->
+   IOException("BT_RESELECT_PHONE 当前投屏身份与保存的手机绑定不符。请用「更换 iPhone」重新选中这台手机。",cause)
+  else -> cause
+ }
 
  private fun selectedAirPlayResponding():Boolean=synchronized(resourceLock){
-  sessions.any{!it.isClosed&&matchesAirPlayController(it)&&it.hasReceivedControl()}
+  sessions.any{!it.isClosed&&controllerDecision(it).authorized&&it.hasReceivedControl()}
  }
 
  private fun confirmBootPeerIfProjected(current:AirPlaySession){
   val candidate=bootPeerCandidate?:return
   val controller=current.controllerId?:return
+  val fingerprint=current.controllerKeyId?:return
   if(!current.hasRenderedVideo)return
   expectedAirPlayController=controller
+  expectedControllerKey=fingerprint
   bootPeerCandidate=null
   val controllerKey="${candidate.verifiedKey}.controller"
   val previousRecord=candidate.prefs.getString(candidate.verifiedKey,null)
@@ -428,14 +460,17 @@ class WiredService:Service() {
   val peerKey=peerControllerKey(candidate.verifiedKey,projectedPhone)
   if(previousRecord!=candidate.value||
      candidate.prefs.getString(candidate.savedKey,null)!=candidate.value||
-     previousController!=controller||candidate.prefs.getString(peerKey,null)!=controller){
+     previousController!=controller||candidate.prefs.getString(peerKey,null)!=controller||
+     candidate.prefs.getString("$peerKey.key_sha256",null)!=fingerprint){
    val edit=candidate.prefs.edit()
    val previousPeer=WirelessPhoneReconnect.choose(previousRecord,candidate.value.substringBefore('|'),false).remembered
    if(previousPeer!=null&&previousController!=null&&!previousPeer.equals(projectedPhone,true)){
-    edit.putString(peerControllerKey(candidate.verifiedKey,previousPeer),previousController)
+    val previousKey=peerControllerKey(candidate.verifiedKey,previousPeer)
+    if(candidate.prefs.getString(previousKey,null)==null)edit.putString(previousKey,previousController)
    }
    edit.putString(candidate.savedKey,candidate.value).putString(candidate.verifiedKey,candidate.value)
-    .putString(controllerKey,controller).putString(peerKey,controller).apply()
+    .putString(controllerKey,controller).putString(peerKey,controller)
+    .putString("$peerKey.key_sha256",fingerprint).apply()
    recordPhoneConnection("projected_peer_verified")
   }
  }
@@ -743,22 +778,44 @@ class WiredService:Service() {
   note("VIDEO_READY","Wi-Fi AirPlay video decoded; press Back to show controls")
  }
  private val listener=object:AirPlaySessionListener {
-  override fun claimProjection(session:AirPlaySession):Boolean=synchronized(resourceLock){
+  override fun claimProjection(session:AirPlaySession,request:ProjectionRequest):Boolean=synchronized(resourceLock){
    if(closed||failed.get()||session.isClosed||!sessions.contains(session))return@synchronized false
-   // Preflight can run in parallel, but a retained session cannot take over before Bluetooth iAP2 is ready.
-   if(!runtimePeerVerified)return@synchronized false
-   if(!matchesAirPlayController(session)){
-    if(!previousAirPlayControllerIgnored){
-     previousAirPlayControllerIgnored=true
-     recordPhoneConnection("previous_airplay_controller_ignored")
+   // A verified remembered phone can reach Wi-Fi just before Bluetooth iAP2 is ready.
+   if(!runtimePeerVerified&&expectedAirPlayController!=null&&controllerDecision(session).authorized){
+    val until=SystemClock.elapsedRealtime()+750L
+    while(!runtimePeerVerified&&!closed&&!failed.get()&&!session.isClosed){
+     val remaining=until-SystemClock.elapsedRealtime()
+     if(remaining<=0L)break
+     resourceLock.wait(remaining)
     }
-    // Release a stale authenticated session's slot without stopping the new phone's listener.
-    runCatching{watchdog.execute{session.close()}}
+   }
+   if(closed||failed.get()||session.isClosed)return@synchronized false
+   if(!runtimePeerVerified){
+    gateEvidence(session,request,"bluetooth_not_verified",503)
     return@synchronized false
    }
    val recovery=wifiRecovery
-   if(recovery!=null&&(session.remoteAddress!=recovery.peer||session.controllerId!=recovery.controllerId))return@synchronized false
-   if(projectionOwner!=null&&projectionOwner!==session)return@synchronized false
+   if(recovery!=null&&(session.remoteAddress!=recovery.peer||session.controllerId!=recovery.controllerId)){
+    gateEvidence(session,request,"recovery_identity_mismatch",503)
+    return@synchronized false
+   }
+   if(projectionOwner!=null&&projectionOwner!==session){
+    gateEvidence(session,request,"projection_owner_busy",503)
+    return@synchronized false
+   }
+   val decision=controllerDecision(session)
+   if(!decision.authorized){
+    if(recovery==null&&identityFailure!=WirelessPhoneReconnect.ControllerDecision.SAVED_BINDING_MISMATCH&&
+       (identityFailure==null||decision!=WirelessPhoneReconnect.ControllerDecision.OTHER_PHONE))identityFailure=decision
+    gateEvidence(session,request,decision.name.lowercase(Locale.US),503)
+    // Let the control reader flush the rejection before releasing this session's slot.
+    session.closeAfterRejectedProjection=true
+    return@synchronized false
+   }
+   if(decision==WirelessPhoneReconnect.ControllerDecision.VERIFIED_KEY_ALIAS&&!bindingAliasLogged){
+    bindingAliasLogged=true
+    gateEvidence(session,request,"verified_key_alias",200)
+   }
    projectionOwner=session
    true
   }
@@ -770,7 +827,7 @@ class WiredService:Service() {
     firstFrameExpectedAt=0L
     if(videoReady)runtimeHealth.begin(System.nanoTime())
    }
-   this@WiredService.session=session;sessionGeneration++;lastFailure=null;wiredStartWatchdog?.sessionActive()
+   this@WiredService.session=session;sessionGeneration++;lastFailure=null;identityFailure=null;wiredStartWatchdog?.sessionActive()
     syncVehicleNightMode()
    resourceLock.notifyAll()
    refreshMediaButtonOwner()
@@ -1247,13 +1304,23 @@ class WiredService:Service() {
   return connectPhonePeer(btStack,discoverPhone(btStack,"remembered_phone_unreachable"),remembered=false)
  }
 
- private fun tryBondedPhones(btStack:UsbBtHostStack,phones:List<String>,preferred:String?,allowIncoming:Boolean):String?{
+ private fun tryBondedPhones(btStack:UsbBtHostStack,phones:List<String>,preferred:String?,allowIncoming:Boolean,extendedProbe:Boolean):String?{
   if(phones.isEmpty())return null
   phase("bluetooth_phone_connect")
   note("BT_PHONE_RECONNECT","正在自动连接已配对的 iPhone。")
   if(allowIncoming&&phones.size==1){
    val phone=phones.single()
-   return phone.takeIf{btStack.tryRememberedPeer(it,4500L)}
+   val timeoutMs=if(extendedProbe)15_000L else 4_500L
+   if(btStack.tryRememberedPeer(phone,timeoutMs))return phone
+   val failure=btStack.lastRememberedFailure()
+   if(extendedProbe&&failure?.stage=="outbound_acl_closed_during_rfcomm"){
+    val retryMs=WirelessPhoneReconnect.REMEMBERED_ACL_CLOSE_RETRY_MS
+    recordPhoneConnection("active_connect_retry_wait",source="remembered_acl_closed",retries=1,retryInMs=retryMs,status=failure.status)
+    Thread.sleep(retryMs)
+    check()
+    if(btStack.tryRememberedPeer(phone,timeoutMs))return phone
+   }
+   return null
   }
   for(phone in phones){
    check()
@@ -1329,11 +1396,11 @@ class WiredService:Service() {
   }
   val manufacturer=btStack.controllerManufacturer
   val hciVersion=btStack.controllerHciVersion
-  if(carplayDiscovery)note("PAIRING_CARPLAY","请在 iPhone「设置 → 通用 → CarPlay 车载」中选择车机广播名称。")
+  if(carplayDiscovery)note("PAIRING_CARPLAY","请在 iPhone「设置 → 通用 → CarPlay 车载」中选择 ${MainActivity.bluetoothName(this)}。")
   else if(scanConfirmed)note("PAIRING","HCI readback confirms inquiry+page scan enabled; controller manufacturer code=$manufacturer, HCI version=$hciVersion. Open iPhone Settings > Bluetooth and pair using the configured adapter name.")
   else note("PAIRING","ATS2851 accepted the inquiry+page scan command; this controller does not provide the readback used for independent confirmation. Pairing is continuing. Open iPhone Settings > Bluetooth now and pair using the configured adapter name.")
   if(!btStack.awaitRfcomm(120000L))throw IOException(
-   if(carplayDiscovery)"120 秒内未接到 iPhone 的 iAP2 连接，请在「设置 → 通用 → CarPlay 车载」中选择车机。"
+   if(carplayDiscovery)"120 秒内未接到 iPhone 的 iAP2 连接。若列表中没有车机，请在车机上点「更换 iPhone」主动搜索。"
    else "No iAP2 RFCOMM connection arrived within 120 seconds; check iPhone Bluetooth pairing and keep the Bluetooth settings page open")
  }
  private fun prepareWirelessNetwork():HybridNetworkSnapshot{
@@ -1408,22 +1475,20 @@ class WiredService:Service() {
   own(Closeable{btConnection.close()},"usb_bt_usb_connection")
   phase("usb_bt_hci_start")
   val bluetoothName=MainActivity.bluetoothName(this)
-  val eirProfile=MainActivity.bluetoothEirProfile(this)
   val ats2851=UsbBluetoothProbe.isKnownAts2851(currentBt.vendorId,currentBt.productId)
+  val rtlFirmwareCandidate=UsbBluetoothProbe.usesBundledRtl8761BuFirmware(currentBt.vendorId,currentBt.productId)
+  val eirProfile=MainActivity.bluetoothEirProfile(this,rtlFirmwareCandidate)
   val activePhoneConnect=ats2851||runtimeReconnect||reselectPhone
-  val carplayDiscovery=ats2851&&!activePhoneConnect&&eirProfile==1
+  val carplayDiscovery=!activePhoneConnect&&eirProfile==1
   val discoveryStrategy=when {
    activePhoneConnect -> "active_iphone"
    carplayDiscovery -> "iap2_carplay_uuid_and_name"
-   eirProfile==1 -> "iap2_uuid_and_name"
-   ats2851 -> "windows_name_and_tx_power"
    else -> "windows_name_only"
   }
   try{MainActivity.record(this,"USB_BT_STACK",JSONObject().put("stage","advertising_config").put("strategy",discoveryStrategy).put("configuredNameBytes",bluetoothName.toByteArray(Charsets.UTF_8).size).put("deviceVid",currentBt.vendorId).put("devicePid",currentBt.productId))}catch(_:Throwable){}
-  val btStack=UsbBtHostStack(this,currentBt,btConnection,bluetoothName,eirProfile,activePhoneConnect);own(btStack,"usb_bt_host_stack")
+  val btStack=UsbBtHostStack(this,currentBt,btConnection,bluetoothName,eirProfile,activePhoneConnect,ats2851||rtlFirmwareCandidate);own(btStack,"usb_bt_host_stack")
   val btStartAt=SystemClock.elapsedRealtime();btStack.start(true)
   ConnectionPrewarm.warmWireless(this)
-  val rtlFirmwareCandidate=UsbBluetoothProbe.usesBundledRtl8761BuFirmware(currentBt.vendorId,currentBt.productId)
   val chipsetHint=UsbBluetoothProbe.chipsetHint(currentBt.vendorId,currentBt.productId)
   log("USB_BT_STACK","stage=start vid=${currentBt.vendorId} pid=${currentBt.productId} chipset=$chipsetHint interfaceCount=${currentBt.interfaceCount} rtl8761buFirmwareCandidate=$rtlFirmwareCandidate ats2851GeneralBondingQuirk=$ats2851")
   try{MainActivity.record(this,"USB_BT_STACK",JSONObject().put("stage","start").put("vid",currentBt.vendorId).put("pid",currentBt.productId).put("chipsetHint",chipsetHint).put("interfaceCount",currentBt.interfaceCount).put("firmwareSetupExpected",rtlFirmwareCandidate).put("ats2851GeneralBondingQuirkEnabled",ats2851).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}catch(_:Throwable){}
@@ -1457,6 +1522,7 @@ class WiredService:Service() {
   val preferred=if(reselectPhone)null else lastProjected
   val bonded=if(reselectPhone||benchmarkConnection)emptyList() else
    WirelessPhoneReconnect.bondedCandidates(preferred?:selection.remembered,btStack.bondedPeerAddresses(),unavailablePhones)
+  try{MainActivity.record(this,"USB_BT_STACK",JSONObject().put("stage","bonded_phone_selection").put("strategy",discoveryStrategy).put("decision",selection.reason).put("candidateCount",bonded.size).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}catch(_:Exception){}
   if(continuingPhoneSelection&&bonded.isEmpty()){
    throw IOException("BT_RESELECT_PHONE 没有其他已配对的 iPhone 可供连接。")
   }
@@ -1464,7 +1530,7 @@ class WiredService:Service() {
    throw IOException("找不到这只适配器已确认的 iPhone，请手动连接。")
   }
   if(activePhoneConnect)btStack.allowPhoneConnections()
-  val selectedPhone=tryBondedPhones(btStack,bonded,preferred?:selection.remembered,allowIncoming=!activePhoneConnect)?:when{
+  val selectedPhone=tryBondedPhones(btStack,bonded,preferred?:selection.remembered,allowIncoming=!activePhoneConnect,extendedProbe=rtlFirmwareCandidate)?:when{
    activePhoneConnect&&bonded.isNotEmpty()&&(bootAutoConnect||runtimeReconnect)->
     throw IOException("BT_RESELECT_PHONE 暂时无法连接已配对的 iPhone。",btStack.lastRememberedFailure())
    activePhoneConnect&&bonded.isNotEmpty()->
@@ -1492,9 +1558,15 @@ class WiredService:Service() {
    val ownController=hybridPrefs.getString(peerControllerKey(verifiedPreference,rfcommPeerAddress),null)
     ?:if(lastProjected.equals(rfcommPeerAddress,ignoreCase=true))hybridPrefs.getString("$verifiedPreference.controller",null) else null
    expectedAirPlayController=ownController.takeUnless{reselectPhone}
-   otherAirPlayControllers=WirelessPhoneReconnect.otherKnownControllers(
-    hybridPrefs.all,MainActivity.PREF_USB_BT_PEER,rfcommPeerAddress,
-   ).filterNot{it==ownController}.toSet()
+   val controllerPreference=peerControllerKey(verifiedPreference,rfcommPeerAddress)
+   // Bind the digest to the recorded ID. An explicit phone re-selection can renew the binding.
+   if(expectedAirPlayController!=null&&hybridPrefs.getString(controllerPreference,null)==ownController)
+    expectedControllerKey=hybridPrefs.getString("$controllerPreference.key_sha256",null)
+     ?.takeIf(WirelessPhoneReconnect::isControllerKeyFingerprint)
+   val otherBindings=WirelessPhoneReconnect.otherBindings(
+    hybridPrefs.all,MainActivity.PREF_USB_BT_PEER,rfcommPeerAddress)
+   otherAirPlayControllers=if(ownController==null)otherBindings.controllers else otherBindings.controllers-ownController
+   otherControllerKeys=otherBindings.pinnedKeys
   }
   log("USB_BT_STACK","stage=rfcomm_connected addressPresent=${rfcommPeerAddress!=null} bluetoothElapsedMs=${SystemClock.elapsedRealtime()-btStartAt}")
   try{MainActivity.record(this,"USB_BT_STACK",JSONObject().put("stage","rfcomm_connected").put("rfcommConnected",true).put("addressPresent",rfcommPeerAddress!=null).put("bluetoothElapsedMs",SystemClock.elapsedRealtime()-btStartAt).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}catch(_:Throwable){}
@@ -1567,6 +1639,9 @@ class WiredService:Service() {
    outgoingCallSetup={callAudioPhase.outgoingSetup}){log("MEDIA",it)}
   renderer.onVideoFailure={fail(IOException("video decode failure",it),"video_decoder")};renderer.routing=AudioRouting(this,renderer);own(renderer,"media");synchronized(Companion){sink=renderer;renderer.setSurface(surface)}
   val media=CarPlayMediaEngine(renderer,true);val pairings=store.pairings()
+  // Migrate older persisted bindings before any incoming Pair Setup can change the store.
+  if(expectedControllerKey==null)expectedControllerKey=expectedAirPlayController?.let(pairings::get)?.let(::controllerKeyFingerprint)
+  otherControllerKeys=otherControllerKeys+otherAirPlayControllers.mapNotNull{pairings.get(it)?.let(::controllerKeyFingerprint)}
   val ipv6ListenerAvailable=ipv6Address!=null
   val configAir=AirPlayConfig(bluetoothName,accessoryMac,hybridBluetoothMac,"320.20",
    AirPlayDisplayConfig(projectionConfig.width,projectionConfig.height,fps=selectedFps),microphone=true,
@@ -1599,6 +1674,7 @@ class WiredService:Service() {
          socket,configAir,identity,pairings,auth,listener,media,recovery?.controllerId,
          controlBootstrapTimeoutMs=AIRPLAY_NEGOTIATION_TIMEOUT_MS,
         )
+        control.negotiationOrdinal=++airPlayCandidateOrdinal
         sessions.add(control)
         airplayTcpAccepted.set(true)
         try{MainActivity.record(this,"HYBRID_AIRPLAY_ACCEPT",JSONObject().put("stage","tcp_accept").put("localAddress",literal).put("addressFamily",family).put("localPort",bound.localPort).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt))}catch(_:Exception){}
@@ -1745,6 +1821,7 @@ class WiredService:Service() {
        if(!closed){
         runtimePhoneBluetooth=rfcommPeerAddress?:selectedPhone
         runtimePeerVerified=true
+        resourceLock.notifyAll()
         maybeReleaseBluetoothBootstrap()
         bootPeerCandidate=BootPeerCandidate(hybridPrefs,peerPreference,verifiedPreference,confirmedPhone)
         session?.let(::confirmBootPeerIfProjected)
@@ -1842,7 +1919,11 @@ class WiredService:Service() {
    synchronized(resourceLock){
     // RECORD can finish after the control loop times out, while diagnostics are collected.
     if(closed||videoReady||session?.isClosed==false||wifiRecoveryInProgress())return
-    if(!tryAlternatePhone(failure,"phone_projection_start",wifi))fail(failure,"phone_projection_start",retry)
+    if(!tryAlternatePhone(failure,"phone_projection_start",wifi)){
+     val repair=identityRepairFailure(failure)
+     if(repair!==failure)fail(repair,"airplay_controller_gate")
+     else fail(failure,"phone_projection_start",retry)
+    }
    }
    return
   }
@@ -1874,7 +1955,11 @@ class WiredService:Service() {
      invited -> IOException("蓝牙控制通道关闭后，iPhone 未完成 Wi-Fi 投屏接续。")
      else -> IOException("蓝牙控制通道在投屏启动前关闭。")
     }
-    if(!tryAlternatePhone(failure,"wifi_handoff_after_rfcomm_close",wifi))fail(failure,"wifi_handoff_after_rfcomm_close",retry)
+    if(!tryAlternatePhone(failure,"wifi_handoff_after_rfcomm_close",wifi)){
+     val repair=identityRepairFailure(failure)
+     if(repair!==failure)fail(repair,"airplay_controller_gate")
+     else fail(failure,"wifi_handoff_after_rfcomm_close",retry)
+    }
    }
    return
   }

@@ -29,7 +29,7 @@ class SdpClient(
 
     sealed class SdpResult<out T> {
         data class Ok<T>(val value: T) : SdpResult<T>()
-        data class Failed(val reason: String) : SdpResult<Nothing>()
+        data class Failed(val reason: String, val transportUnavailable: Boolean = false) : SdpResult<Nothing>()
         object ServiceNotFound : SdpResult<Nothing>()
     }
 
@@ -41,6 +41,12 @@ class SdpClient(
         private const val MAX_CONTINUATION_SIZE = 16
         private const val MAX_RESPONSE_SIZE = 65_535
         private const val MAX_RESPONSE_PARTS = 32
+        private val LEGACY_PHONE_UUID_BYTES = uuidBigEndian(UsbBtIdentity.LEGACY_IAP2_IPHONE_UUID)
+
+        internal fun queryPhoneService(query: (ByteArray) -> SdpResult<Int>): SdpResult<Int> {
+            val modern = query(IAP2_UUID_BYTES)
+            return if (modern === SdpResult.ServiceNotFound) query(LEGACY_PHONE_UUID_BYTES) else modern
+        }
 
         /** SDP attribute: Protocol Descriptor List. */
         private const val ATTR_PROTOCOL_DESCRIPTOR_LIST = 0x0004
@@ -235,23 +241,27 @@ class SdpClient(
      * Query the peer's iAP2 service and return its RFCOMM server channel,
      * or a failure. Opens (and keeps) the SDP L2CAP channel for reuse.
      */
-    fun findIap2RfcommChannel(): SdpResult<Int> {
-        val ch = ensureChannel() ?: return SdpResult.Failed("SDP L2CAP channel failed")
+    fun findPhoneRfcommChannel(): SdpResult<Int> = queryPhoneService(::findIap2RfcommChannel)
+
+    private fun findIap2RfcommChannel(target: ByteArray): SdpResult<Int> {
+        val ch = ensureChannel() ?: return SdpResult.Failed("SDP L2CAP channel failed", transportUnavailable = true)
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(QUERY_TIMEOUT_MS)
         val attributes = ByteArrayOutputStream()
         val tokens = HashSet<List<Byte>>()
         var continuation = byteArrayOf()
         for (part in 1..MAX_RESPONSE_PARTS) {
-            if (closed || System.nanoTime() >= deadline) return SdpResult.Failed("SDP query timeout")
+            if (closed || System.nanoTime() >= deadline) {
+                return SdpResult.Failed("SDP query timeout", transportUnavailable = true)
+            }
             val tid = nextTransactionId.getAndIncrement() and 0xffff
-            if (!l2cap.send(ch, buildSearchAttrRequest(tid, continuation))) {
-                return SdpResult.Failed("failed to send SDP request")
+            if (!l2cap.send(ch, buildSearchAttrRequest(tid, continuation, target))) {
+                return SdpResult.Failed("failed to send SDP request", transportUnavailable = true)
             }
             val response = try {
                 waitResponse(tid, deadline)
             } catch (failure: IllegalStateException) {
                 return SdpResult.Failed(failure.message ?: "SDP error")
-            } ?: return SdpResult.Failed("SDP query timeout")
+            } ?: return SdpResult.Failed("SDP query timeout", transportUnavailable = true)
             if (response.attributeLists.size > MAX_RESPONSE_SIZE - attributes.size()) {
                 return SdpResult.Failed("SDP reply exceeds the attribute size limit")
             }
@@ -277,13 +287,12 @@ class SdpClient(
             if (remaining <= 0) return null
             val pdu = responses.poll(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(400)), TimeUnit.NANOSECONDS)
                 ?: continue
-            if (pdu.size == 7 && pdu[0] == 0x01.toByte() &&
-                ((pdu[1].toInt() and 0xff) shl 8 or (pdu[2].toInt() and 0xff)) == tid) {
+            if (pdu.size < 3 || ((pdu[1].toInt() and 0xff) shl 8 or (pdu[2].toInt() and 0xff)) != tid) continue
+            if (pdu.size == 7 && pdu[0] == 0x01.toByte()) {
                 val error = ((pdu[5].toInt() and 0xff) shl 8) or (pdu[6].toInt() and 0xff)
                 throw IllegalStateException("SDP error=0x${error.toString(16)}")
             }
-            val parsed = parseResponse(pdu, tid)
-            if (parsed != null) return parsed
+            return parseResponse(pdu, tid) ?: throw IllegalStateException("Invalid SDP response")
         }
         return null
     }
@@ -318,10 +327,14 @@ class SdpClient(
      * Service Search Attribute Request for the iAP2 128-bit UUID, asking only
      * for the Protocol Descriptor List attribute.
      */
-    internal fun buildSearchAttrRequest(transactionId: Int, continuation: ByteArray = byteArrayOf()): ByteArray {
+    internal fun buildSearchAttrRequest(
+        transactionId: Int,
+        continuation: ByteArray = byteArrayOf(),
+        target: ByteArray = targetUuidBytes,
+    ): ByteArray {
         require(continuation.size <= MAX_CONTINUATION_SIZE)
         // ServiceSearchPattern: DES (0x35) len | UUID128 (0x1C) + 16 bytes
-        val searchPattern = byteArrayOf(0x35, 0x11, 0x1C) + targetUuidBytes
+        val searchPattern = byteArrayOf(0x35, 0x11, 0x1C) + target
         // AttributeIDList: DES (0x35) len=3 | UINT16 (0x09) 0x0004
         val attrList = byteArrayOf(0x35, 0x03, 0x09, 0x00, 0x04)
         val params = searchPattern +

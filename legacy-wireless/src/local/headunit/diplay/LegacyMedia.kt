@@ -16,6 +16,7 @@ private data class LegacyAlsaOpened(val candidate:AlsaCapturePathSelector.Candid
 class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,private val preferredAvcDecoder:String?,
  private val outgoingCallSetup:()->Boolean={false},private val log:(String)->Unit):MediaSink,Closeable {
  private val siriCapture=SiriCapturePolicy()
+ private val echoReference=AlsaEchoReference()
  fun speechMode(params:Map<String,Any?>){if(siriCapture.update(params))log("microphone_speech_mode=${siriCapture.mode}")}
  private class VideoTarget(val surface:Surface?,config:ByteArray?=null){
   val input=VideoInput().apply{config?.let{configure(it)}}
@@ -471,6 +472,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   private val realtime=id.type!=BufferedAudioStream.STREAM_TYPE
   private val realtimeMusic=music&&realtime
   private val alertAudio=f.audioType.equals("alert",ignoreCase=true)
+  private val protectedSpeech=realtime&&!music&&(ownsCallMode||alertAudio)
   private val speechTiming=if(realtime&&!music)SpeechPlayoutTuning(if(alertAudio)"call" else role)else null
   private val stop=AtomicBoolean(false)
   // A full 700 ms target can contain 280 short Opus frames. The independent byte cap also bounds LPCM.
@@ -481,7 +483,8 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   }
   private val rtpOrder=when{
    realtimeMusic -> RealtimeAudioOrder(queue,clockRate=f.rtpClockRate)
-   realtime -> RealtimeAudioOrder(queue,clockRate=f.rtpClockRate,gapWaitMs=12L)
+   realtime -> RealtimeAudioOrder(queue,clockRate=f.rtpClockRate,gapWaitMs=12L,
+       speechPrefillRate=if(protectedSpeech)f.sampleRate else 0)
    else -> null
   }
   private val musicTiming=if(realtimeMusic)MusicPlayoutTuning(musicPrefillMs)else null
@@ -493,6 +496,8 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   private var maxTrackWriteNs=0L
   private var maxMusicQueueAgeNs=0L
   private var maxDecoderInputNs=0L
+  private var speechConcealedFrames=0L
+  private var speechFadedRecoveries=0L
   // Keep call PCM in its negotiated format. The on-device 12-profile replay
   // found clear speech for STREAM_MUSIC / MODE_NORMAL / swapped PCM at 32 kHz
   // mono. The prior software 32->48 kHz + mono->stereo conversion was not
@@ -507,7 +512,11 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   private var lastClockQueueDrops=0L
   private var trackRate=outputRate
   private var trackResetAtBytes=0L
-  private val callDownlinkGain=if(role=="call")CallDownlinkGain(outputRate,outputChannels)else null
+  private var untrackedPhaseTone=false
+  private val callDownlinkGain=if(role=="call"){
+   routing?.captureContext()?.let{CallVolumeOptions.read(it)}
+   CallDownlinkGain(outputRate,outputChannels)
+  }else null
   private val doubleRate=if(role!="call"&&outputRate!=f.sampleRate)PcmDoubleRate(outputChannels)else null
   private val rateConverter:((ByteArray)->ByteArray)?=when {
    role=="call"&&outputRate!=f.sampleRate -> Pcm16RateConverter(f.sampleRate,outputRate,outputChannels).let{converter->{input:ByteArray->converter.convert(input)}}
@@ -551,6 +560,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
     appliedVolume=Float.NaN
     previous
    }
+   if(rejected!=null)echoReference.retire(rejected)
    runCatching{rejected?.stop()}
    runCatching{rejected?.release()}
    playing=false
@@ -563,13 +573,27 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   }
   private fun stopIdleNavigation(){
    if(playing&&role=="navigation"&&!navigationActivity.active(System.nanoTime())){
-    track?.stop()
+    track?.let{echoReference.invalidate(it);it.stop()}
     playing=false
     trackResetAtBytes=bytesWritten
     lastHead=0L
     speechTiming?.reset()
     log("navigation_idle_stopped")
    }
+  }
+  private fun recordEchoPlayback(output:AudioTrack,bytes:ByteArray,offset:Int,length:Int){
+   val level=appliedVolume
+   val frameBytes=outputChannels*2
+   val acceptedBefore=bytesWritten-trackResetAtBytes
+   if(stop.get()||untrackedPhaseTone||!echoReference.active()||!(level>0f)||acceptedBefore%frameBytes!=0L||
+       offset%frameBytes!=0||length%frameBytes!=0)return
+   val before=System.nanoTime()
+   val head=runCatching{output.playbackHeadPosition.toLong() and 0xffffffffL}.getOrNull()?:return
+   val after=System.nanoTime()
+   // The API 17 playback head is an unsigned frame counter. Reject snapshots stalled by scheduling.
+   if(after-before>5_000_000L)return
+   echoReference.accept(output,bytes,offset,length,trackRate,outputChannels,role=="navigation",
+       acceptedBefore/frameBytes,head,before+(after-before)/2,level)
   }
   private fun write(input:ByteArray){
    val channelBytes=if(outputChannels!=f.channels)PcmEvidence.stereo(input)else input
@@ -582,7 +606,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
     if(level==0f){mutedPackets++;musicClock?.reset();speechTiming?.clearDry();progress();return}
     if(callDownlinkGain!=null){
      CallDuplexAB.callDownlinkFirstPcm(routing?.captureContext())
-     callDownlinkGain.apply(bytes)
+     callDownlinkGain.apply(bytes,CallVolumeOptions.current())
     }
     if(!playing){
      try{
@@ -596,13 +620,22 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       throw failure
      }
     }
-    if(role=="call")CallDuplexAB.injectPhaseTone(routing?.captureContext(),track!!,outputRate,outputChannels,stream)
+    if(role=="call"){
+     val output=track!!
+     CallDuplexAB.injectPhaseTone(routing?.captureContext(),output,outputRate,outputChannels,stream)
+     if(!untrackedPhaseTone&&CallDuplexAB.isProbeActive()){
+      // This explicit diagnostic writes separately and does not enter bytesWritten.
+      untrackedPhaseTone=true
+      echoReference.invalidate(output)
+     }
+    }
     var at=0
     while(at<bytes.size&&!stop.get()){
      val started=if(music||speechTiming!=null)System.nanoTime()else 0L
      val runway=observeMusicBeforeWrite(started)
+     val output=track!!
      val n=try{
-      track!!.write(bytes,at,bytes.size-at).also{result->
+      output.write(bytes,at,bytes.size-at).also{result->
        if(result<=0&&!stop.get())throw IllegalStateException("AudioTrack write failed: $result")
       }
      }catch(failure:RuntimeException){
@@ -610,8 +643,10 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       if(at==0&&bytesWritten==trackResetAtBytes&&reopenNavigationOnMedia("first_write",failure)!=null)continue@playback
       throw failure
      }
+     val writeFinished=if(started!=0L)System.nanoTime()else 0L
+     if(n>0)recordEchoPlayback(output,bytes,at,n)
      if(started!=0L){
-      val wroteForNs=System.nanoTime()-started
+      val wroteForNs=writeFinished-started
       maxTrackWriteNs=maxOf(maxTrackWriteNs,wroteForNs)
       // A long blocking write can hide an underrun while the driver accepts the new buffer.
       if(runway>0L&&wroteForNs>runway)musicClock?.reset()
@@ -692,7 +727,9 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    maxMusicQueueAgeNs=0L
    maxDecoderInputNs=0L
    val queueDrops=queue.drops()
-   log("$tag role=$role stream=$stream writtenBytes=$bytesWritten mutedPackets=$mutedPackets queueSize=${queue.size()} queueDrops=$queueDrops playbackHeadFrames=$lastHead trackQueuedMs=$queuedMs emptyQueuePolls=$emptyQueuePolls peak=${pcmEvidence.peak} nonzero=${pcmEvidence.nonzero} volume=$appliedVolume$callStats$musicStats")
+   val recoveryStats=if(protectedSpeech)" speechConcealedFrames=$speechConcealedFrames"+
+       " speechFadedRecoveries=$speechFadedRecoveries ${rtpOrder?.summary().orEmpty()}" else ""
+   log("$tag role=$role stream=$stream writtenBytes=$bytesWritten mutedPackets=$mutedPackets queueSize=${queue.size()} queueDrops=$queueDrops playbackHeadFrames=$lastHead trackQueuedMs=$queuedMs emptyQueuePolls=$emptyQueuePolls peak=${pcmEvidence.peak} nonzero=${pcmEvidence.nonzero} volume=$appliedVolume$callStats$musicStats$recoveryStats")
    if(role=="call"){
     val context=routing?.captureContext()?:return
     val summary="codec=${f.codec.name} inputRate=${f.sampleRate} inputChannels=${f.channels}"+
@@ -716,6 +753,32 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    var decodedPcm=ByteArray(0)
    var aacSamplesQueued=0L
    var rtpGeneration=0L
+   val canConceal=protectedSpeech&&f.codec!=AudioCodecKind.AAC_LC
+   val packetLoss=if(canConceal)SpeechRtpLoss(f.sampleRate,f.rtpClockRate)else null
+   val pcmRecovery=if(canConceal)SpeechPcmConcealment(f.sampleRate,f.channels)else null
+   fun sequence(packet:AudioInput.Packet):Int=
+       ((packet.bytes[2].toInt() and 255) shl 8) or (packet.bytes[3].toInt() and 255)
+   fun gapBefore(packet:AudioInput.Packet):Int=packetLoss?.missingFrames(
+       rtpOrder?.skippedBeforePacket?:0,sequence(packet),packet.sample,packet.audioFrames,
+       packet.arrivedNs,rtpGeneration)?:0
+   fun hasConcealmentRunway():Boolean=playing&&appliedVolume>0f&&
+       trackQueuedFrames()>=maxOf(1L,trackRate*8L/1000L)
+   fun fillGap(pcm:ByteArray,frames:Int):Boolean{
+    val before=bytesWritten
+    write(pcm)
+    if(bytesWritten==before)return false
+    speechConcealedFrames+=frames
+    return true
+   }
+   fun finishSpeechRecovery(packet:AudioInput.Packet,pcm:ByteArray,fade:Boolean){
+    packetLoss?.decoded(sequence(packet),packet.sample,pcm.size/(f.channels*2),
+        packet.arrivedNs,rtpGeneration)
+    if(fade&&pcmRecovery!=null){
+     pcmRecovery.fadeIn(pcm)
+     speechFadedRecoveries++
+    }
+    pcmRecovery?.remember(pcm)
+   }
    val reorderRunwayFrames=outputRate*(if(realtimeMusic)35L else 18L)/1000L
    val hasReorderRunway={playing&&appliedVolume>0f&&trackQueuedFrames()>reorderRunwayFrames}
    val info=MediaCodec.BufferInfo()
@@ -736,7 +799,9 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
     if(playing){
      t.pause()
      t.flush()
+     echoReference.invalidate(t)
      playing=false
+     untrackedPhaseTone=false
      trackResetAtBytes=bytesWritten
      lastHead=0L
     }
@@ -851,6 +916,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
        if(rtpGeneration!=rtpOrder.generation){
         rtpGeneration=rtpOrder.generation
         resetAudioTimeline(t,opus)
+        packetLoss?.reset()
         speechTiming?.reset()
         musicPrimed=!music
         musicDrySinceNs=null
@@ -899,16 +965,22 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       }
      }
      val c=decoder
+     val missingFrames=gapBefore(p)
      if(music)maxMusicQueueAgeNs=maxOf(maxMusicQueueAgeNs,System.nanoTime()-p.arrivedNs)
      if(opus!=null){
+      val concealed=if(missingFrames>0&&hasConcealmentRunway()){
+       opus.conceal(missingFrames)?.let{fillGap(it,missingFrames)}==true
+      }else false
       val decodeStartNs=if(speechTiming!=null)System.nanoTime()else 0L
       val pcm=opus.decode(p.bytes,MicrophonePacketizer.RTP_HEADER_LEN,p.bytes.size-MicrophonePacketizer.RTP_HEADER_LEN)
       if(decodeStartNs!=0L)maxDecoderInputNs=maxOf(maxDecoderInputNs,System.nanoTime()-decodeStartNs)
       pending=null
       if(pcm==null){
+       packetLoss?.reset()
        if(opusErrors++<3)log("audio_opus_decode_failed eventType=audio_codec_failure role=$role codec=OPUS stage=decode")
        continue
       }
+      if(canConceal)finishSpeechRecovery(p,pcm,missingFrames>0&&!concealed)
       write(pcm)
      }else if(c==null){
       val headerSize=MicrophonePacketizer.RTP_HEADER_LEN
@@ -922,6 +994,10 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       for(i in 0 until length step 2){
        decodedPcm[i]=p.bytes[headerSize+i+1]
        decodedPcm[i+1]=p.bytes[headerSize+i]
+      }
+      if(pcmRecovery!=null){
+       if(missingFrames>0&&hasConcealmentRunway())fillGap(pcmRecovery.fadeToSilence(missingFrames),missingFrames)
+       finishSpeechRecovery(p,decodedPcm,missingFrames>0)
       }
       write(decodedPcm)
       pending=null
@@ -944,7 +1020,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
      if(pending==null&&++packets==1)log("audio_first_packet_written_or_queued")
      drain()
     }
-    }catch(_:InterruptedException){}catch(e:Throwable){if(!stop.get())log("audio_failed="+e.javaClass.simpleName+" detail="+e.message+" written="+bytesWritten)}finally{if(role=="call")CallRouteSelfTest.finishPlaybackCapture();speechProgress("ended",if(stop.get())-1L else trackQueuedFrames());val callStats=callDownlinkGain?.let{" ${pcmEvidence.byteOrderCandidateSummary()} ${it.summary()}"}.orEmpty();val dryStats=if(realtimeMusic)" ${musicDrySummary()}"else "";log("audio_summary role=$role stream=$stream written=$bytesWritten mutedPackets=$mutedPackets dropped=${queue.drops()} headBeforeStop=$lastHead volume=$appliedVolume peak=${pcmEvidence.peak} nonzero=${pcmEvidence.nonzero}$callStats$dryStats");stop.set(true);queue.clear();runCatching{decoder?.stop()};runCatching{decoder?.release()};runCatching{track?.stop()};runCatching{track?.release()};track=null;if(ownsCallMode)routing?.endCallAudio()}
+    }catch(_:InterruptedException){}catch(e:Throwable){if(!stop.get())log("audio_failed="+e.javaClass.simpleName+" detail="+e.message+" written="+bytesWritten)}finally{if(role=="call")CallRouteSelfTest.finishPlaybackCapture();speechProgress("ended",if(stop.get())-1L else trackQueuedFrames());val callStats=callDownlinkGain?.let{" ${pcmEvidence.byteOrderCandidateSummary()} ${it.summary()}"}.orEmpty();val dryStats=if(realtimeMusic)" ${musicDrySummary()}"else "";log("audio_summary role=$role stream=$stream written=$bytesWritten mutedPackets=$mutedPackets dropped=${queue.drops()} headBeforeStop=$lastHead volume=$appliedVolume peak=${pcmEvidence.peak} nonzero=${pcmEvidence.nonzero}$callStats$dryStats");stop.set(true);queue.clear();runCatching{decoder?.stop()};runCatching{decoder?.release()};track?.let{echoReference.retire(it)};runCatching{track?.stop()};runCatching{track?.release()};track=null;if(ownsCallMode)routing?.endCallAudio()}
   }
   fun released()=!thread.isAlive
   override fun close(){
@@ -952,6 +1028,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    val currentTrack=track
    queue.clear()
    lastHead=runCatching{currentTrack?.playbackHeadPosition?.toLong()?.and(0xffffffffL)?:lastHead}.getOrDefault(lastHead)
+   if(currentTrack!=null)echoReference.retire(currentTrack)
    runCatching{currentTrack?.pause()}
    runCatching{currentTrack?.flush()}
    thread.interrupt()
@@ -971,9 +1048,11 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   private val telephonyFilter=if(c.audioType.equals("telephony",true))TelephonyMicFilter(c.sampleRate)else null
   private val thread=MediaWorkers.start("api17-mic"){capture()}
   private fun releaseRecorder(){val r=recorder?:return;runCatching{r.stop()};r.release();check(r.state==AudioRecord.STATE_UNINITIALIZED){"Microphone release incomplete"};recorder=null;activeSource=0;requestedRecorderSource=null;readRecovery.recorderStopped()}
-  private fun processCapturedPcm(buffer:ByteArray,diagnostic:CallMicCapture.Recorder?){
+  private fun processCapturedPcm(buffer:ByteArray,diagnostic:CallMicCapture.Recorder?,
+       alsaEcho:AlsaCallEcho?=null,captureEndNs:Long=0L){
    val start=System.nanoTime()
    diagnostic?.before(buffer)
+   if(alsaEcho!=null&&!CallDuplexAB.isProbeActive())alsaEcho.process(buffer,captureEndNs)
    telephonyFilter?.process(buffer)
    diagnostic?.after(buffer)
    val done=System.nanoTime()
@@ -1064,13 +1143,23 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
     if(active==null){for(candidate in beforeCards.values)mixerSnapshot(candidate,"after");logScan("no_open_candidate",null);log("microphone_capture_fallback path=AudioRecord reason=no_usable_alsa_capture_node kind=${c.audioType} native=true");return false}
    logScan("opened",active)
    var selected=active!!
+   var alsaEcho:AlsaCallEcho?=null
+   var previouslyOpenedEchoPath=false
    log("microphone_capture_path=alsa_dynamic path=${selected.candidate.path} source=${selected.candidate.source} kind=${c.audioType} hwRate=${selected.rate} hwChannels=${selected.channels} targetRate=${c.sampleRate} profile=${inventory.profileKey}")
    var captured=0L;var silentWindows=0;var signalReported=false
    var filled=0;var carry=0;var frac=0.0
    var windowPackets=0;var windowPeak=0;var windowAbs=0L;var windowSamples=0L;var windowStart=System.nanoTime()
    try{
+    if(telephonyFilter!=null) {
+     alsaEcho=runCatching{echoReference.open(c.sampleRate,buffer.size)}
+         .onFailure{log("microphone_alsa_echo_open_failed error=${it.javaClass.simpleName}")}.getOrNull()
+    }
     while(!stop.get()){
      val current=active?:break
+     if(previouslyOpenedEchoPath)alsaEcho?.reset()
+     previouslyOpenedEchoPath=alsaEcho!=null
+     var echoReadFrames=0L
+     var echoReadAnchorNs=0L
      // Read at most one negotiated packet interval, including for LPCM.
      val readFrames=c.captureFramesPerPacket(current.rate)
      val frameBytes=current.channels*2
@@ -1095,7 +1184,23 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
         log("microphone_alsa_read_exhausted path=${current.candidate.path} result=${if(n<0)"read_error" else "timeout"} stage=read errno=${if(n<0)-n else 0}")
         break
        }
-       if(frames==0){reportUplink("mic_transmit",timing.reportIfDue(readFinished));Thread.sleep(5);continue}
+       if(frames==0){
+        if(n<0&&echoReadFrames>0){alsaEcho?.reset();echoReadFrames=0}
+        reportUplink("mic_transmit",timing.reportIfDue(readFinished));Thread.sleep(5);continue
+       }
+      val echoReadEndNs=if(alsaEcho!=null){
+       // Raw ALSA reads carry no capture timestamp. Anchor the first completed read
+       // and advance by the actual number of samples, including short read returns.
+       val previous=echoReadFrames
+       echoReadFrames+=frames
+       val endOffset=echoReadFrames/current.rate*1_000_000_000L+
+           (echoReadFrames%current.rate)*1_000_000_000L/current.rate
+       if(previous==0L||kotlin.math.abs(readFinished-(echoReadAnchorNs+endOffset))>100_000_000L){
+        if(previous>0L)alsaEcho.reset()
+        echoReadAnchorNs=readFinished-endOffset
+       }
+       minOf(echoReadAnchorNs+endOffset,readFinished)
+      }else 0L
       inputLevels?.observe(raw,frames)
       for(f in 0 until frames){var acc=0;var ch=0;while(ch<current.channels){val o=(f*current.channels+ch)*2;acc+=((raw[o].toInt() and 255) or (raw[o+1].toInt() shl 8)).toShort().toInt();ch++};mono[f]=acc/current.channels}
       var fi=frac
@@ -1114,7 +1219,9 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
        val amp=kotlin.math.abs(v);if(amp>windowPeak)windowPeak=amp;windowAbs+=amp;windowSamples++
        buffer[filled++]=(v and 255).toByte();buffer[filled++]=((v shr 8) and 255).toByte()
        if(filled==buffer.size){
-        processCapturedPcm(buffer,diagnostic)
+        val afterSample=frames-1-i
+        val blockEndNs=if(alsaEcho==null)0L else echoReadEndNs-afterSample*1_000_000_000L/current.rate
+        processCapturedPcm(buffer,diagnostic,alsaEcho,blockEndNs)
         if(sendFrame(buffer)){captured++;windowPackets++}
         filled=0
        }
@@ -1162,7 +1269,14 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       return false
      }
     }
-    }finally{active?.let{AlsaProbe.captureClose(it.handle)};for(candidate in beforeCards.values)mixerSnapshot(candidate,"after");log("microphone_alsa_closed kind=${c.audioType} selected=${selected.candidate.path} capturedPackets=$captured")}
+    }finally{
+     val echoSummary=alsaEcho?.diagnosticSummary()
+     echoReference.release(alsaEcho)
+     active?.let{AlsaProbe.captureClose(it.handle)}
+     for(candidate in beforeCards.values)mixerSnapshot(candidate,"after")
+     if(echoSummary!=null)log("microphone_alsa_echo $echoSummary")
+     log("microphone_alsa_closed kind=${c.audioType} selected=${selected.candidate.path} capturedPackets=$captured")
+    }
    return true
   }
   private fun capture(){

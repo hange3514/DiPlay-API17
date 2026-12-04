@@ -21,7 +21,6 @@ import java.util.Locale;
 
 /** Service-facing lifecycle and iAP2 byte stream for the APK-owned USB Bluetooth controller. */
 public final class UsbBtHostStack implements Closeable {
-    private static final String IPHONE_IAP2_UUID = "02030302-1d19-415f-86f2-22a2106a0a77";
     private static final int MAX_PHONE_CANDIDATES = 24;
     private static final int INQUIRY_AND_PAGE_SCAN = 3;
     private static final int PAGE_SCAN = 2;
@@ -56,14 +55,14 @@ public final class UsbBtHostStack implements Closeable {
     private OutboundFailure rememberedFailure;
 
     public UsbBtHostStack(Context context, UsbDevice device, UsbDeviceConnection connection,
-            String bluetoothName, int eirProfile, boolean outboundOnly) {
+            String bluetoothName, int eirProfile, boolean outboundOnly, boolean allowIap2ChannelFallback) {
         this.context = context.getApplicationContext();
         this.device = device;
         this.connection = connection;
         this.outboundOnly = outboundOnly;
         this.nameBytes = bluetoothName.getBytes(Charset.forName("UTF-8")).length;
         this.adapter = new UsbBtBluetoothAdapter(this.context, device, connection, bluetoothName,
-                eirProfile == 1 ? 1 : 0, outboundOnly, new UsbBtBluetoothAdapter.Listener() {
+                eirProfile == 1 ? 1 : 0, outboundOnly, allowIap2ChannelFallback, new UsbBtBluetoothAdapter.Listener() {
                     @Override public boolean onIncomingStream(String address, BlockingDuplexByteStream incoming) {
                         return !outboundOnly && attachStream(address, incoming);
                     }
@@ -123,6 +122,8 @@ public final class UsbBtHostStack implements Closeable {
             record("controller_ready", new JSONObject()
                     .put("hciVersion", getControllerHciVersion())
                     .put("hciManufacturer", getControllerManufacturer())
+                    .put("eirWriteStatus", adapter.getEirWriteStatus())
+                    .put("classOfDeviceWriteStatus", adapter.getClassOfDeviceWriteStatus())
                     .put("scanEnableRequested", getScanEnableRequested())
                     .put("scanEnableWriteStatus", getScanEnableWriteStatus())
                     .put("scanEnableWriteAccepted", isScanEnableWriteAccepted())
@@ -316,8 +317,8 @@ public final class UsbBtHostStack implements Closeable {
         OutboundFailure error = null;
         try {
             BlockingDuplexByteStream opened = rememberedProbe
-                    ? adapter.openRememberedRfcommStream(address, IPHONE_IAP2_UUID)
-                    : adapter.openRfcommStream(address, IPHONE_IAP2_UUID);
+                    ? adapter.openRememberedRfcommStream(address)
+                    : adapter.openRfcommStream(address);
             if (opened == null) return;
             boolean accepted;
             synchronized (stateLock) {

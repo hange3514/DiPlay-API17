@@ -22,6 +22,7 @@ public final class WirelessOpus {
     public static final class Decoder {
         private final OpusDecoder decoder;
         private final int channels;
+        private final int minimumPlcSamples;
         private final int maximumSamplesPerChannel;
         private final short[] samples;
         private byte[] pcm = new byte[0];
@@ -33,6 +34,7 @@ public final class WirelessOpus {
                 throw new IllegalArgumentException("Unsupported Opus decode format");
             }
             this.channels = channels;
+            minimumPlcSamples = sampleRate / 400; // Opus concealment uses 2.5ms units.
             maximumSamplesPerChannel = sampleRate * MAX_DECODE_DURATION_MS / 1000;
             samples = new short[maximumSamplesPerChannel * channels];
             try {
@@ -56,6 +58,22 @@ public final class WirelessOpus {
                 return null;
             }
             if (decoded <= 0 || decoded > maximumSamplesPerChannel) return null;
+            return outputPcm(decoded);
+        }
+
+        /** Best-effort PCM for a verified, short packet gap on the same Opus stream. */
+        public byte[] conceal(int missingSamples) {
+            if (!usable || missingSamples <= 0 || missingSamples > minimumPlcSamples * 12
+                    || missingSamples % minimumPlcSamples != 0) return null;
+            try {
+                int decoded = decoder.decode(null, 0, 0, samples, 0, missingSamples, false);
+                return decoded == missingSamples ? outputPcm(decoded) : null;
+            } catch (OpusException | RuntimeException | AssertionError error) {
+                return null;
+            }
+        }
+
+        private byte[] outputPcm(int decoded) {
             int count = decoded * channels;
             if (pcm.length != count * 2) pcm = new byte[count * 2];
             for (int index = 0, output = 0; index < count; index++) {

@@ -17,17 +17,24 @@ class PairVerify(
     private var sharedSecret: ByteArray? = null
     private var encryptionKey: ByteArray? = null
     private var keys: ControlKeys? = null
-    private var verified = false
-    private var controllerId: String? = null
+    internal enum class Verification { NOT_STARTED, STARTED, FAILED, VERIFIED }
+    private data class VerifiedController(val identifier: String, val keyFingerprint: String)
+    @Volatile private var controller: VerifiedController? = null
+    @Volatile internal var verification = Verification.NOT_STARTED
+        private set
 
-    val isVerified: Boolean get() = verified
-    val verifiedControllerId: String? get() = controllerId
+    val isVerified: Boolean get() = controller != null
+    val verifiedControllerId: String? get() = controller?.identifier
+    internal val verifiedControllerKeyFingerprint: String? get() = controller?.keyFingerprint
     val controlKeys: ControlKeys? get() = keys
     val shared: ByteArray? get() = sharedSecret
 
     fun handle(body: ByteArray): ByteArray {
         val tlv = Tlv8Codec.decode(body)
         val state = tlv[TYPE_STATE]?.firstOrNull()?.toInt()?.and(0xff)
+        // A verified control connection keeps the keys and peer that authenticated it.
+        // Starting another exchange would replace the event secret under the original cipher.
+        if (isVerified) return err(state ?: 0)
         return try {
             when (state) {
                 1 -> m2(tlv)
@@ -41,6 +48,7 @@ class PairVerify(
 
     private fun m2(tlv: Map<Int, ByteArray>): ByteArray {
         val clientEphemeralPublicKey = tlv[TYPE_PUBLIC_KEY] ?: return err(2)
+        if (!isVerified) verification = Verification.STARTED
         val pair = AirPlayCrypto.x25519Generate()
         ephemeralPublicKey = pair.publicKey
         this.clientEphemeralPublicKey = clientEphemeralPublicKey
@@ -96,17 +104,18 @@ class PairVerify(
         val readKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_WRITE_KEY_INFO.asciiBytes())
         val writeKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_READ_KEY_INFO.asciiBytes())
         keys = ControlKeys(readKey, writeKey)
-        verified = true
-        this.controllerId = controllerId.toString(Charsets.UTF_8)
+        controller = VerifiedController(controllerId.toString(Charsets.UTF_8), controllerKeyFingerprint(controllerLtpk))
+        verification = Verification.VERIFIED
         return Tlv8Codec.encode(listOf(Tlv8Item(TYPE_STATE, byteArrayOf(4))))
     }
 
-    private fun err(state: Int): ByteArray = Tlv8Codec.encode(
-        listOf(
+    private fun err(state: Int): ByteArray {
+        if (!isVerified) verification = Verification.FAILED
+        return Tlv8Codec.encode(listOf(
             Tlv8Item(TYPE_STATE, byteArrayOf(state.toByte())),
             Tlv8Item(TYPE_ERROR, byteArrayOf(ERROR_AUTHENTICATION.toByte())),
-        ),
-    )
+        ))
+    }
 
     private companion object {
         const val TYPE_IDENTIFIER = 0x01

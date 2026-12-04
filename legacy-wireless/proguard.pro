@@ -59,6 +59,7 @@
 -keep class local.headunit.diplay.AccessibilityEntry { *; }
 -keep class local.headunit.diplay.NativeCrypto { *; }
 -keep class local.headunit.diplay.NativeUplinkOpus { native <methods>; }
+-keep class local.headunit.diplay.NativeCallEcho { native <methods>; }
 
 -keep class com.shilapi.xcertplay.airplay.AirPlayCrypto { public *; }
 

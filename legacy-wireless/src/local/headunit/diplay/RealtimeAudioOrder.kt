@@ -7,13 +7,14 @@ internal class RealtimeAudioOrder(
     private val queue: AudioInput,
     clockRate: Int,
     gapWaitMs: Long,
+    speechPrefillRate: Int = 0,
     private val now: () -> Long = System::nanoTime,
 ) {
     constructor(
         queue: AudioInput,
         clockRate: Int = 48_000,
         now: () -> Long = System::nanoTime,
-    ) : this(queue, clockRate, 25L, now)
+    ) : this(queue, clockRate, 25L, now = now)
 
     private data class RestartCandidate(val packet: AudioInput.Packet, val sequence: Int)
     private data class HeldPacket(val packet: AudioInput.Packet, val observedNs: Long)
@@ -31,6 +32,7 @@ internal class RealtimeAudioOrder(
     private val playedSequences = IntArray(PLAYED_HISTORY_SIZE) { -1 }
     private val playedSamples = IntArray(PLAYED_HISTORY_SIZE)
     private val prefillSeen = LongArray(FORWARD_SEQUENCE_LIMIT / Long.SIZE_BITS + 1)
+    private val speechPrefill = if (speechPrefillRate > 0) ContiguousSpeechPrefill(speechPrefillRate, clockRate) else null
     private var pendingFrames = 0
     private var nextSequence = -1
     private var activeSsrc = 0
@@ -43,8 +45,11 @@ internal class RealtimeAudioOrder(
     var generation = 0L
         private set
     private var expiredPackets = 0L
+    var skippedBeforePacket = 0
+        private set
 
     fun poll(timeoutMs: Long, allowGapWait: () -> Boolean): AudioInput.Packet? {
+        skippedBeforePacket = 0
         val end = now() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0))
         repeat(MAX_PACKETS_PER_POLL) {
             pruneExpired()
@@ -90,12 +95,16 @@ internal class RealtimeAudioOrder(
 
     private fun countPrefill(first: AudioInput.Packet, queued: Iterable<AudioInput.Packet>): Int {
         prefillSeen.fill(0L)
+        speechPrefill?.reset()
         val current = now()
         var frames = first.audioFrames.toLong()
+        val contiguous = speechPrefill
         for ((sequence, held) in pending) {
-            if (!queue.expired(held.packet) && countPrefillSequence(sequenceDistance(sequence))) {
-                frames += held.packet.audioFrames
-            }
+            val packet = held.packet
+            if (queue.expired(packet)) continue
+            val distance = sequenceDistance(sequence)
+            if (contiguous != null) contiguous.offer(distance, packet.sample, packet.audioFrames)
+            else if (countPrefillSequence(distance)) frames += packet.audioFrames
         }
         for (packet in queued) {
             val source = ssrc(packet.bytes)
@@ -111,9 +120,11 @@ internal class RealtimeAudioOrder(
                     (pending.isNotEmpty() && sampleDelta > immediateSeekSamples))) return -1
             if (distance < 0 || sampleDelta < 0) continue
             if (sampleDelta > (distance + 1L) * maxPacketSamples + timelineJumpSamples) continue
-            if (countPrefillSequence(distance)) frames += packet.audioFrames
+            if (contiguous != null) contiguous.offer(distance, packet.sample, packet.audioFrames)
+            else if (countPrefillSequence(distance)) frames += packet.audioFrames
         }
-        return frames.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return contiguous?.result(first.sample, first.audioFrames)
+            ?: frames.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 
     private fun countPrefillSequence(distance: Int): Boolean {
@@ -261,7 +272,8 @@ internal class RealtimeAudioOrder(
     private fun skipGap(): AudioInput.Packet? {
         pruneExpired()
         val nearest = pending.keys.minByOrNull(::sequenceDistance) ?: return null
-        skippedPackets += sequenceDistance(nearest).toLong()
+        skippedBeforePacket = sequenceDistance(nearest)
+        skippedPackets += skippedBeforePacket.toLong()
         return deliver(takePending(nearest)!!, nearest)
     }
 

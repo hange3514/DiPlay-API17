@@ -8,6 +8,14 @@ import org.junit.Test
 import java.util.Locale
 
 class WirelessPhoneReconnectTest {
+    @Test
+    fun rememberedPeerRetriesOnlyOnceAfterAclClosesWhileOpeningRfcomm() {
+        val stage = "outbound_acl_closed_during_rfcomm"
+        assertEquals(650L, WirelessPhoneReconnect.retryDelayMs(stage, 0x13, true, 0, 2000L))
+        assertEquals(0L, WirelessPhoneReconnect.retryDelayMs(stage, 0x13, true, 1, 2000L))
+        assertEquals(0L, WirelessPhoneReconnect.retryDelayMs(stage, 0x13, false, 0, 2000L))
+    }
+
     private val adapter = "02:aa:22:33:44:55"
     private val phone = "02:aa:bb:cc:dd:ee"
     private val saved = "$adapter|$phone"
@@ -58,11 +66,14 @@ class WirelessPhoneReconnectTest {
 
     @Test fun onlyTheSelectedAuthenticatedControllerCanTakeOverProjection() {
         val others = setOf("old-controller")
-        assertFalse(WirelessPhoneReconnect.matchesAirPlayController(null, null, others))
-        assertFalse(WirelessPhoneReconnect.matchesAirPlayController("old-controller", null, others))
-        assertFalse(WirelessPhoneReconnect.matchesAirPlayController("unrelated-controller", "selected-controller", others))
-        assertTrue(WirelessPhoneReconnect.matchesAirPlayController("selected-controller", "selected-controller", others))
-        assertTrue(WirelessPhoneReconnect.matchesAirPlayController("selected-controller", null, others))
+        fun allowed(id: String?, expected: String?) =
+            WirelessPhoneReconnect.controllerDecision(id, "proof", expected, null, others, emptySet()).authorized
+
+        assertFalse(allowed(null, null))
+        assertFalse(allowed("old-controller", null))
+        assertFalse(allowed("unrelated-controller", "selected-controller"))
+        assertTrue(allowed("selected-controller", "selected-controller"))
+        assertTrue(allowed("selected-controller", null))
     }
 
     @Test fun historicalControllersStayBoundToTheirOwnPhoneAcrossAdapterChanges() {
@@ -76,8 +87,8 @@ class WirelessPhoneReconnectTest {
             "$second.peer.02:33:44:55:66:77.controller" to "unbonded-phone-controller",
             "$second.peer.${phone.uppercase(Locale.US)}.controller" to "same-phone-controller",
         )
-        assertEquals(setOf("unbonded-phone-controller"), WirelessPhoneReconnect.otherKnownControllers(values, prefix, phone))
-        assertEquals(setOf("first-controller", "same-phone-controller"), WirelessPhoneReconnect.otherKnownControllers(values, prefix, "02:33:44:55:66:77"))
+        assertEquals(setOf("unbonded-phone-controller"), WirelessPhoneReconnect.otherBindings(values, prefix, phone).controllers)
+        assertEquals(setOf("first-controller", "same-phone-controller"), WirelessPhoneReconnect.otherBindings(values, prefix, "02:33:44:55:66:77").controllers)
     }
 
     @Test fun invalidOrOtherAdapterRecordsDoNotHideKnownLegacyPhone() {
@@ -160,5 +171,57 @@ class WirelessPhoneReconnectTest {
         assertFalse(WirelessPhoneReconnect.isTransientAclFailure("outbound_sdp_failed", 0x0b))
         assertFalse(WirelessPhoneReconnect.isTransientAclFailure("outbound_rfcomm_failed", 0x04))
         assertFalse(WirelessPhoneReconnect.isTransientAclFailure("outbound_unavailable", 0x0b))
+    }
+
+    @Test fun fallbackToSecondPhonePreservesIdentityAcrossControllerAliases() {
+        val selection = WirelessPhoneReconnect.bondedCandidates("11:11:11:11:11:11",
+            listOf("11:11:11:11:11:11","22:22:22:22:22:22"),
+            listOf("11:11:11:11:11:11"))
+        assertEquals(listOf("22:22:22:22:22:22"), selection)
+        val decision = WirelessPhoneReconnect.controllerDecision(
+            "phone-b-current", "phone-b-key", "phone-b-old", "phone-b-key",
+            setOf("phone-a-id"), setOf("phone-a-key"))
+        assertEquals(WirelessPhoneReconnect.ControllerDecision.VERIFIED_KEY_ALIAS, decision)
+    }
+
+    @Test fun rejectsOtherPhoneByEitherIdOrVerifiedKey() {
+        val expected = "phone-b-id"
+        for ((id,key) in listOf("phone-a-id" to "phone-b-key", "phone-a-new-id" to "phone-a-key")) {
+            for (target in listOf(expected, null)) {
+                assertEquals(WirelessPhoneReconnect.ControllerDecision.OTHER_PHONE,
+                    WirelessPhoneReconnect.controllerDecision(id,key,target,"phone-b-key",
+                        setOf("phone-a-id"),setOf("phone-a-key")))
+            }
+        }
+    }
+
+    @Test fun oldIdWithoutProofAndChangedKeyCannotTakeOver() {
+        assertEquals(WirelessPhoneReconnect.ControllerDecision.UNVERIFIED,
+            WirelessPhoneReconnect.controllerDecision("phone-b-id",null,"phone-b-id","phone-b-key",
+                emptySet(),emptySet()))
+        assertEquals(WirelessPhoneReconnect.ControllerDecision.SAVED_BINDING_MISMATCH,
+            WirelessPhoneReconnect.controllerDecision("phone-b-id","new-key","phone-b-id","phone-b-key",
+                emptySet(),emptySet()))
+        assertEquals(WirelessPhoneReconnect.ControllerDecision.SAVED_BINDING_MISMATCH,
+            WirelessPhoneReconnect.controllerDecision("different-id","new-key","phone-b-id",null,
+                emptySet(),emptySet()))
+    }
+
+    @Test fun explicitReselectionStillRejectsAnAliasOfTheOtherPhonesPinnedKey() {
+        val prefix="phone"
+        val btA="11:11:11:11:11:11"
+        val btB="22:22:22:22:22:22"
+        val adapter="33:33:33:33:33:33"
+        val keyA="a".repeat(64)
+        val keyB="b".repeat(64)
+        val a="$prefix.$adapter.verified.peer.$btA.controller"
+        val b="$prefix.$adapter.verified.peer.$btB.controller"
+        val record=mapOf(a to "phone-a-old", "$a.key_sha256" to keyA,
+            b to "phone-b-previous", "$b.key_sha256" to keyB)
+        val others=WirelessPhoneReconnect.otherBindings(record,prefix,btB)
+        assertEquals(setOf("phone-a-old"),others.controllers)
+        assertEquals(setOf(keyA),others.pinnedKeys)
+        assertEquals(WirelessPhoneReconnect.ControllerDecision.OTHER_PHONE,
+            WirelessPhoneReconnect.controllerDecision("phone-a-new",keyA,null,null,others.controllers,others.pinnedKeys))
     }
 }

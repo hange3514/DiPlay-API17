@@ -51,6 +51,8 @@ class UsbBtHci private constructor(
         val realtekFirmwareSelected: Boolean,
         val scanEnableUsbSubmitResult: Int?,
         val scanEnableWriteCount: Int,
+        val eirWriteStatus: Int,
+        val classOfDeviceWriteStatus: Int,
     )
 
     companion object {
@@ -275,18 +277,20 @@ class UsbBtHci private constructor(
         if (ssp is HciResult.Failed) return ssp
         command("Write_Authentication_Enable", HciProtocol.OP_WRITE_AUTHENTICATION_ENABLE, byteArrayOf(0))
         command("Write_Inquiry_Mode", HciProtocol.OP_WRITE_INQUIRY_MODE, byteArrayOf(2))
-        command("Write_Class_Of_Device", HciProtocol.OP_WRITE_CLASS_OF_DEVICE,
+        val classOfDeviceWrite = command("Write_Class_Of_Device", HciProtocol.OP_WRITE_CLASS_OF_DEVICE,
             HciProtocol.encodeWriteClassOfDevice(identity.classOfDevice))
 
         val txPower = if (ats2851 || eirProfile == 1) {
             returns("Read_Inquiry_Response_TX_Power", HciProtocol.OP_READ_INQUIRY_RESPONSE_TX_POWER)?.getOrNull(1)?.toInt()
         } else null
         val eir = if (eirProfile == 1) identity.extendedInquiryResponse(txPower) else nameEir(name, txPower)
-        command("Write_Extended_Inquiry_Response", HciProtocol.OP_WRITE_EXTENDED_INQUIRY_RESPONSE,
+        val eirWrite = command("Write_Extended_Inquiry_Response", HciProtocol.OP_WRITE_EXTENDED_INQUIRY_RESPONSE,
             HciProtocol.encodeWriteExtendedInquiryResponse(eir))
         val initialized = InitResult(
             bdAddr, bufferSize, steps, name, -1, -1, null, null,
             manufacturer.manufacturer, manufacturer.hci, setupRealtek, null, 0,
+            (eirWrite as? HciResult.Failed)?.status ?: 0,
+            (classOfDeviceWrite as? HciResult.Failed)?.status ?: 0,
         )
         val requested = when {
             deferPhoneConnections -> HciProtocol.SCAN_DISABLED

@@ -13,6 +13,50 @@ import java.util.concurrent.atomic.AtomicReference
 
 class ClassicUsbProtocolReplayTest {
     @Test
+    fun carPlayEirProfileServesAccessoryOnItsAdvertisedRfcommChannel() {
+        val client = SdpClient(L2capLayer(7) { _, _ -> error("no radio in SDP codec replay") }, 7)
+        val accessory = uuidBigEndian(UsbBtIdentity.IAP2_ACCESSORY_UUID)
+        val phone = uuidBigEndian(UsbBtIdentity.IAP2_IPHONE_UUID)
+        val identity = UsbBtIdentity("DiPlay")
+        val eir = identity.extendedInquiryResponse()
+        assertTrue(eir.asList().windowed(accessory.size).any { it == accessory.asList() })
+        fun response(profile: Int, target: ByteArray): SdpClient.ParsedResponse {
+            val service = SdpCodec.iap2Record(identity.iap2RfcommChannel,
+                serviceUuid = UsbBtIdentity.incomingServiceUuid(profile))
+            val request = client.buildSearchAttrRequest(1, target = target)
+            return requireNotNull(SdpClient.parseResponse(SdpServer(listOf(service)).handle(request, 128), 1))
+        }
+        assertEquals(1, SdpClient.extractRfcommChannel(response(1, accessory)))
+        assertTrue(SdpClient.hasNoServiceRecords(response(1, phone).attributeLists))
+        assertEquals(1, SdpClient.extractRfcommChannel(response(0, phone)))
+    }
+
+    @Test
+    fun outboundQueriesLegacyPhoneUuidOnlyAfterAValidModernNoMatch() {
+        val modern = uuidBigEndian(UsbBtIdentity.IAP2_IPHONE_UUID)
+        val legacy = uuidBigEndian(UsbBtIdentity.LEGACY_IAP2_IPHONE_UUID)
+        val resolved = SdpClient.SdpResult.Ok(5)
+        val queries = ArrayList<ByteArray>()
+        val aliased = SdpClient.queryPhoneService { target ->
+            queries.add(target)
+            if (queries.size == 1) SdpClient.SdpResult.ServiceNotFound else resolved
+        }
+        assertEquals(resolved, aliased)
+        assertEquals(2, queries.size)
+        assertArrayEquals(modern, queries[0])
+        assertArrayEquals(legacy, queries[1])
+        for (modernResult in listOf(resolved, SdpClient.SdpResult.Failed("invalid SDP response"),
+                SdpClient.SdpResult.Failed("SDP timeout", transportUnavailable = true))) {
+            queries.clear()
+            assertEquals(modernResult, SdpClient.queryPhoneService { target ->
+                queries.add(target)
+                modernResult
+            })
+            assertArrayEquals(modern, queries.single())
+        }
+    }
+
+    @Test
     fun fragmentedInformationRequestGetsTheBasicFeaturesResponse() {
         val replies = ArrayList<ByteArray>()
         val layer = L2capLayer(7) { handle, packet ->

@@ -49,6 +49,14 @@ if __name__=='__main__':
         name = ('Java_local_headunit_diplay_NativeUplinkOpus_' + method).encode('ascii')
         if name + b'\x00' not in mic_opus_bytes:
             raise SystemExit('Missing native microphone encoder export: ' + method)
+    echo_native = Path(os.environ['DIPLAY_CALL_ECHO_NATIVE']).expanduser().resolve(strict=True)
+    echo_bytes = echo_native.read_bytes()
+    if not echo_bytes.startswith(b'\x7fELF\x01\x01') or echo_bytes[18:20] != b'\x28\x00':
+        raise SystemExit('The call echo processor must be ARM ELF32')
+    for method in ('create', 'process', 'reset', 'destroy'):
+        symbol = ('Java_local_headunit_diplay_NativeCallEcho_' + method).encode('ascii')
+        if symbol + b'\x00' not in echo_bytes:
+            raise SystemExit('Missing call echo JNI export: ' + method)
     native_bytes=native.read_bytes()
     for marker in (b"btstack_run_loop", b"libusb_submit_transfer", b"Java_local_headunit_diplay_UsbBtHostStack_native"):
         if marker in native_bytes:
@@ -80,6 +88,7 @@ if __name__=='__main__':
         for f in (BUILD/'dex').glob('*.dex'):z.write(f,f.name)
         z.write(BUILD/'libdiplayusb.so','lib/armeabi-v7a/libdiplayusb.so')
         z.write(mic_opus, 'lib/armeabi-v7a/' + mic_opus.name)
+        z.write(echo_native, 'lib/armeabi-v7a/libdiplay_call_echo.so')
     run([bt/'zipalign.exe','-f','4',BUILD/'unsigned.apk',BUILD/'aligned.apk'],'align')
     dist=ROOT/'dist';dist.mkdir(exist_ok=True)
     manifest=(ROOT/'AndroidManifest.xml').read_text(encoding='utf-8')
