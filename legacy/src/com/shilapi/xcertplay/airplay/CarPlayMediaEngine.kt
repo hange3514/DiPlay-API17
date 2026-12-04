@@ -260,8 +260,11 @@ class CarPlayMediaEngine(
         session.logDebug("audio_setup type=$type kind=$audioType codec=${format.codec} rate=${format.sampleRate} channels=${format.channels}")
         val connectionId = stream["streamConnectionID"]
         val latencyMs = (stream["audioLatencyMs"] as? Number)?.toInt() ?: 0
-        val meta = AudioMeta(type, format, connectionId, latencyMs)
         val microphone = microphoneConfig(session, type, stream, format)
+        val duplexSpeech = format.codec == AudioCodecKind.LPCM &&
+            AppMicrophoneRequestPolicy.isDuplexSpeechPlayback(audioType, microphone?.channels == 1)
+        val playbackFormat = if (duplexSpeech) format.copy(duplexSpeech = true) else format
+        val meta = AudioMeta(type, playbackFormat, connectionId, latencyMs)
         if (type == STREAM_TYPE_MAIN_AUDIO && audioType != "media") {
             val input = stream["input"]?.toString() ?: "none"
             val micPort = ((stream["dataPort"] as? Number)?.toInt() ?: 0) in 1..65535
@@ -301,8 +304,8 @@ class CarPlayMediaEngine(
         lateinit var delivery: AudioDeliveryGate
         delivery = AudioDeliveryGate(
             alive = { !session.isClosed && audioDeliveries[streamKey] === delivery },
-            start = { firstSample -> meta.firstSample = firstSample; meta.originNs = System.nanoTime(); sink.onAudioStarted(streamId, format, firstSample); microphoneGate?.onDownlink() },
-            packet = { rtp, sample -> sink.onAudioRtp(streamId, format, rtp, sample) },
+            start = { firstSample -> meta.firstSample = firstSample; meta.originNs = System.nanoTime(); sink.onAudioStarted(streamId, playbackFormat, firstSample); microphoneGate?.onDownlink() },
+            packet = { rtp, sample -> sink.onAudioRtp(streamId, playbackFormat, rtp, sample) },
             stop = { sink.onAudioStopped(streamId) },
             stopCapture = microphoneGate?.let { it::close },
         )

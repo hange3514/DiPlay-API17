@@ -2,17 +2,18 @@ package local.headunit.diplay
 
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Low-latency, call-uplink-only PCM cleanup. It runs after microphone capture
+ * Low-latency microphone PCM cleanup. It runs after capture
  * and resampling, immediately before packetization; it never changes routing,
  * capture source, timing, or the received call audio.
  */
-internal class TelephonyMicFilter(sampleRate: Int) {
+internal class TelephonyMicFilter(private val sampleRate: Int) {
     private val cutoffHz = min(90.0, sampleRate * 0.025).coerceAtLeast(40.0)
     private val b0: Double
     private val b1: Double
@@ -32,6 +33,8 @@ internal class TelephonyMicFilter(sampleRate: Int) {
     private var packetsSinceEstimate = 0
     private var noiseFloor = 180.0
     private var gain = 1.0
+    private val speechHoldSamples = sampleRate * 80 / 1_000
+    private var speechRemaining = 0
     private var lastFilteredRms = 0
     private var lastOutputRms = 0
 
@@ -71,26 +74,39 @@ internal class TelephonyMicFilter(sampleRate: Int) {
 
         val rms = sqrt(sumSquares / samples).toInt().coerceAtMost(32767)
         lastFilteredRms = rms
-        updateNoiseEstimate(rms)
-
         // A gentle downward expander reduces noise between syllables without hard gating.
         val lower = max(110.0, noiseFloor * 1.45)
         val upper = max(lower + 1.0, noiseFloor * 3.0)
+        val voiced = rms >= upper
+        val holdSpeech = voiced || speechRemaining > 0
+        speechRemaining = if (voiced) speechHoldSamples else (speechRemaining - samples).coerceAtLeast(0)
+        // RMS alone cannot distinguish a loud cabin from ongoing speech. Learn only nearby
+        // quiet levels outside the speech hold, so a long phrase cannot raise its own gate.
+        if (!holdSpeech && rms in 1..lower.toInt()) updateNoiseEstimate(rms)
         val target = when {
-            rms >= upper -> 1.0
+            holdSpeech -> 1.0
             rms <= lower -> 0.36
             else -> 0.36 + 0.64 * ((rms - lower) / (upper - lower))
         }
         val startGain = gain
-        val smoothing = if (target < gain) 0.38 else 0.72
-        gain += (target - gain) * smoothing
+        if (target != gain) {
+            val timeConstantSeconds = if (target < gain) 0.042 else 0.016
+            val smoothing = 1.0 - exp(-samples / (sampleRate * timeConstantSeconds))
+            gain += (target - gain) * smoothing
+            if (target == 1.0 && gain > 0.99999) gain = 1.0
+        }
+        if (startGain == 1.0 && gain == 1.0) {
+            lastOutputRms = rms
+            return
+        }
 
         var outputSquares = 0.0
+        val gainPerSample = (gain - startGain) / samples
         for (i in 0 until samples) {
             val at = i * 2
             val input = ((pcm[at].toInt() and 0xff) or (pcm[at + 1].toInt() shl 8)).toShort().toDouble()
             // Ramp gain across each packet to avoid clicks at packet boundaries.
-            val sampleGain = startGain + (gain - startGain) * ((i + 1.0) / samples)
+            val sampleGain = startGain + gainPerSample * (i + 1)
             val bounded = (input * sampleGain).coerceIn(-32768.0, 32767.0).toInt()
             pcm[at] = bounded.toByte()
             pcm[at + 1] = (bounded shr 8).toByte()
@@ -110,7 +126,7 @@ internal class TelephonyMicFilter(sampleRate: Int) {
         val percentile = sortedHistory[(historyCount / 10).coerceAtMost(historyCount - 1)].toDouble()
         if (percentile <= 0.0) return
         val target = percentile.coerceIn(40.0, 1800.0)
-        // Track changing cabin noise, but adapt more slowly upward so speech is not learned as noise.
+        // Adapt slowly upward even when the low-energy window admits new background noise.
         val smoothing = if (target < noiseFloor) 0.18 else 0.025
         noiseFloor += (target - noiseFloor) * smoothing
     }

@@ -32,11 +32,11 @@ object LegacyAudioPolicy {
  @JvmStatic fun callFocusStream(secondMusic:Int):Int=stream("call",secondMusic)
  @JvmStatic fun usesPlatformPhoneStrategy(secondMusic:Int):Boolean=selectCallRoute(secondMusic,false).platformPhoneStrategy
  @JvmStatic fun usesClientCallFocus(secondMusic:Int):Boolean=true
- @JvmStatic fun role(type:Int,kind:String):String=when(kind.lowercase(java.util.Locale.US)) {
+ @JvmStatic @JvmOverloads fun role(type:Int,kind:String,duplexSpeech:Boolean=false):String=when(kind.lowercase(java.util.Locale.US)) {
   "telephony" -> "call"
   "speechrecognition" -> "assistant"
   "media" -> "media"
-  "default", "alert", "compatibility" -> if(type==102) "media" else "navigation"
+  "default", "compatibility" -> if(duplexSpeech) "assistant" else if(type==102) "media" else "navigation"
   else -> if(type==102) "media" else "navigation"
  }
  @JvmStatic fun stream(role:String,secondMusic:Int):Int=when(role) {

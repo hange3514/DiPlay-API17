@@ -521,10 +521,10 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
  }
  @Synchronized override fun onAudioStarted(id:AudioStreamId,format:com.shilapi.xcertplay.airplay.AudioFormat,firstSample:Int){
   if(closed.get())return
-  log("audio_stream_start type=${id.type} kind=${id.audioType} codec=${format.codec} rate=${format.sampleRate} channels=${format.channels} payloadType=${format.payloadType} firstRtpSample=${firstSample.toLong() and 0xffffffffL}")
+  log("audio_stream_start type=${id.type} kind=${id.audioType} codec=${format.codec} duplexSpeech=${format.duplexSpeech} rate=${format.sampleRate} channels=${format.channels} payloadType=${format.payloadType} firstRtpSample=${firstSample.toLong() and 0xffffffffL}")
   val previous=audio.keys.filter{it.type==id.type&&it.audioType==id.audioType}
   for(key in previous)audio.remove(key)?.let{it.close();check(it.released()){"Previous audio worker is still releasing"}}
-  val callMode=LegacyAudioPolicy.role(id.type,format.audioType)=="call"
+  val callMode=LegacyAudioPolicy.role(id.type,format.audioType,format.duplexSpeech)=="call"
   if(callMode){
    beginCallMediaEpisode()
    if(refreshMediaAfterCall)routing?.watchMediaLeaseBeforeCall()
@@ -605,9 +605,10 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
  }
   inner class AudioOutput(private val id:AudioStreamId,private val f:com.shilapi.xcertplay.airplay.AudioFormat,
       private val ownsCallMode:Boolean,private val firstSample:Int):Closeable {
-  val role=LegacyAudioPolicy.role(id.type,f.audioType);private var stream=routing?.stream(role)?:AudioManager.STREAM_MUSIC
+  val role=LegacyAudioPolicy.role(id.type,f.audioType,f.duplexSpeech);private var stream=routing?.stream(role)?:AudioManager.STREAM_MUSIC
   private var playing=false;private val navigationActivity=NavigationActivity()
-  private val callPlayout=if(role=="call"||f.audioType.equals("alert",ignoreCase=true))CallPlayoutBuffer(f.sampleRate)else null
+  private val callProcessing=ownsCallMode||f.duplexSpeech
+  private val callPlayout=if(callProcessing||f.audioType.equals("alert",ignoreCase=true))CallPlayoutBuffer(f.sampleRate)else null
   private val stop=AtomicBoolean(false)
   private val trackRefreshGeneration=AtomicLong()
   private var lastTrackRefreshAttempt=0L
@@ -628,14 +629,15 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
   // found clear speech for STREAM_MUSIC / MODE_NORMAL / swapped PCM at 32 kHz
   // mono. The prior software 32->48 kHz + mono->stereo conversion was not
   // covered by that audible result, so do not add it to the production path.
-  private val outputChannels=LegacyAudioPolicy.outputChannels(role,f.channels)
-  private val outputRate=LegacyAudioPolicy.outputRate(role,f.sampleRate)
-  private val callDownlinkGain=if(role=="call")CallDownlinkGain(outputRate,outputChannels)else null
+  private val formatRole=if(callProcessing)"call" else role
+  private val outputChannels=LegacyAudioPolicy.outputChannels(formatRole,f.channels)
+  private val outputRate=LegacyAudioPolicy.outputRate(formatRole,f.sampleRate)
+  private val callDownlinkGain=if(callProcessing)CallDownlinkGain(outputRate,outputChannels)else null
   private var echoTrack: AudioTrack? = null
   private var echoWritten = 0L
   private var echoProbeTrack: AudioTrack? = null
   private val rateConverter:((ByteArray)->ByteArray)?=when {
-   role=="call"&&outputRate!=f.sampleRate -> Pcm16RateConverter(f.sampleRate,outputRate,outputChannels).let{converter->{input:ByteArray->converter.convert(input)}}
+   callProcessing&&outputRate!=f.sampleRate -> Pcm16RateConverter(f.sampleRate,outputRate,outputChannels).let{converter->{input:ByteArray->converter.convert(input)}}
    outputRate!=f.sampleRate -> PcmDoubleRate(outputChannels).let{converter->{input:ByteArray->converter.convert(input)}}
    else -> null
   }
@@ -1032,7 +1034,7 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
      "queueDrops=${queue.drops()} refreshPending=${trackRefreshGeneration.get()==after.generation} resourcesReleased=${callResourcesReleased()}")
   }
   private fun loop(){
-   if(role=="call")runCatching{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)}
+   if(callProcessing)runCatching{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)}
    var decoder:MediaCodec?=null
    var inputBuffers:Array<ByteBuffer>?=null;var outputBuffers:Array<ByteBuffer>?=null;var inFlight=0
    val info=MediaCodec.BufferInfo()
@@ -1084,7 +1086,7 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
         if(stop.get())break
         callPrefills++
         if(runway==0L)callDryPrefills++
-        log("audio_call_prefill role=$role kind=${f.audioType} codec=${f.codec} stage=${arrival.name.lowercase(Locale.US)} "+
+        log("audio_call_prefill role=$role kind=${f.audioType} codec=${f.codec} duplexSpeech=${f.duplexSpeech} stage=${arrival.name.lowercase(Locale.US)} "+
          "targetMs=${timing.targetFrames*1000/f.sampleRate} bufferedMs=${frames*1000L/f.sampleRate} "+
          "waitedMs=${(System.nanoTime()-started)/1_000_000} trackQueuedFrames=$runway")
        }
@@ -1131,7 +1133,7 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
   private val stop=AtomicBoolean(false);@Volatile private var recorder:AudioRecord?=null;@Volatile private var socket:DatagramSocket?=null
   private var activeSource=0
   private val readRecovery=MicrophoneReadRecoveryPolicy()
-  private val telephonyFilter=if(c.audioType.equals("telephony",true))TelephonyMicFilter(c.sampleRate)else null
+  private val voiceFilter=TelephonyMicFilter(c.sampleRate)
   private val thread=MediaWorkers.start("api17-mic"){capture()}
   private fun releaseRecorder(){val r=recorder?:return;runCatching{r.stop()};r.release();check(r.state==AudioRecord.STATE_UNINITIALIZED){"Microphone release incomplete"};recorder=null;activeSource=0;readRecovery.recorderStopped()}
   private fun alsaCapture(s:DatagramSocket,counters:MicrophoneCounters,buffer:ByteArray,context:android.content.Context?):Boolean{
@@ -1212,17 +1214,17 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
    logScan("opened",active)
    var selected=active!!
    log("microphone_capture_path=alsa_dynamic path=${selected.candidate.path} source=${selected.candidate.source} kind=${c.audioType} hwRate=${selected.rate} hwChannels=${selected.channels} targetRate=${c.sampleRate} profile=${inventory.profileKey}")
-   val echo = if (telephonyFilter != null) echoReference.open(c.sampleRate, buffer.size) else null
-   if (telephonyFilter != null) log("microphone_alsa_echo enabled=${echo != null} rate=${c.sampleRate} bytes=${buffer.size}")
+   val echo=runCatching{echoReference.open(c.sampleRate,buffer.size)}
+    .onFailure{log("microphone_alsa_echo_open_failed kind=${c.audioType} error=${it.javaClass.simpleName}")}.getOrNull()
+   log("microphone_alsa_echo enabled=${echo!=null} kind=${c.audioType} rate=${c.sampleRate} bytes=${buffer.size}")
    var captured=0L;var silentWindows=0;var signalReported=false
    var filled=0;var carry=0;var frac=0.0
    var windowPackets=0;var windowPeak=0;var windowAbs=0L;var windowSamples=0L;var windowStart=System.nanoTime()
    try{
     while(!stop.get()){
      val current=active?:break
-     val captureFrames=if(telephonyFilter!=null)
-      ((c.samplesPerPacket.toLong()*current.rate+c.sampleRate-1)/c.sampleRate).toInt()
-      else maxOf(1024/(2*current.channels),current.rate/10)
+     // Keep capture latency bound to one negotiated microphone packet.
+     val captureFrames=((c.samplesPerPacket.toLong()*current.rate+c.sampleRate-1)/c.sampleRate).toInt()
      val raw=ByteArray(captureFrames*current.channels*2)
      val mono=IntArray(captureFrames)
      val sameRate=current.rate==c.sampleRate
@@ -1284,7 +1286,7 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
          val remaining=(frames-1.0-(if(sameRate)i.toDouble() else fi)).coerceAtLeast(0.0)
          echo.process(buffer,captureEnd-(remaining*1_000_000_000.0/current.rate).toLong())
         }
-        telephonyFilter?.process(buffer)
+        voiceFilter.process(buffer)
         val p=MicrophonePacketizer.sealPacket(c.key,c.payloadType,counters,MicrophonePacketizer.toCarPlayMicrophoneWirePcm(buffer),c.rtpSamplesPerPacket)
         s.send(DatagramPacket(p,p.size,c.host,c.port));captured++;windowPackets++;filled=0
        }
@@ -1297,7 +1299,7 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
       val now=System.nanoTime()
       if(now-windowStart>=TimeUnit.SECONDS.toNanos(1)){
        val meanAbs=if(windowSamples==0L)0L else windowAbs/windowSamples
-       log("microphone_duplex_evidence kind=${c.audioType} path=${current.candidate.path} source=alsa windowPackets=$windowPackets windowPeak=$windowPeak windowMeanAbs=$meanAbs hwRate=${current.rate} hwChannels=${current.channels} nextRtpSequence=${counters.sequence} dsp=${telephonyFilter?.diagnosticSummary()?:"off"} ${echo?.diagnosticSummary().orEmpty()}")
+       log("microphone_duplex_evidence kind=${c.audioType} path=${current.candidate.path} source=alsa windowPackets=$windowPackets windowPeak=$windowPeak windowMeanAbs=$meanAbs hwRate=${current.rate} hwChannels=${current.channels} nextRtpSequence=${counters.sequence} dsp=${voiceFilter.diagnosticSummary()} ${echo?.diagnosticSummary().orEmpty()}")
        if(!signalReported&&windowPeak>=128&&meanAbs>=16L){
         AlsaCapturePathSelector.rememberSignal(context,inventory,current.candidate.path,current.rate,current.channels,windowPeak,meanAbs)
         log("microphone_alsa_signal_detected path=${current.candidate.path} peak=$windowPeak meanAbs=$meanAbs rate=${current.rate} channels=${current.channels}")
@@ -1336,7 +1338,7 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
    try{
     log("microphone_negotiated kind=${c.audioType} codec=${c.codec} rate=${c.sampleRate} channels=${c.channels} payloadType=${c.payloadType} frameMillis=${c.frameMillis} frameBytes=${c.frameBytes} rtpSamples=${c.rtpSamplesPerPacket}")
     require(c.codec==AudioCodecKind.LPCM&&c.channels==1&&c.sampleRate in 8000..48000&&c.frameBytes in 2..8192&&c.frameMillis in 1..100)
-    if(telephonyFilter!=null)log("microphone_dsp enabled=true kind=telephony location=pcm_before_packetizer routeChanged=false sourceChanged=false downlinkChanged=false ${telephonyFilter.diagnosticSummary()}")
+    log("microphone_dsp enabled=true kind=${c.audioType} location=pcm_before_packetizer ${voiceFilter.diagnosticSummary()}")
     val context=routing?.captureContext()
     val s=LegacySockets.udp();socket=s;val counters=MicrophoneCounters();val buffer=ByteArray(c.frameBytes);var filled=0;var paused=false;var nextSilenceNs=0L
     // Prefer a direct, dynamically discovered ALSA input on every microphone stream.
@@ -1389,7 +1391,7 @@ class LegacyMedia @JvmOverloads constructor(surface:Surface?,private val width:I
        MicrophoneReadRecoveryPolicy.Action.FATAL -> throw IOException("Microphone read failed after ${readRecovery.restartAttempts} restarts: $n")
       }
      if(!siriCapture.capture(supported,c.audioType)||CallDuplexAB.holdMicrophone(if(c.audioType.equals("telephony",true))CallDuplexAB.microphoneStage(context,activeSource,recorder?.recordingState?:0)else -1)){filled=0;continue}
-     if(filled==buffer.size){for(i in buffer.indices step 2){val sample=((buffer[i].toInt() and 255) or (buffer[i+1].toInt() shl 8)).toShort().toInt();val amp=kotlin.math.abs(sample);if(amp>windowPeak)windowPeak=amp;windowAbs+=amp;windowSamples++};telephonyFilter?.process(buffer);val p=MicrophonePacketizer.sealPacket(c.key,c.payloadType,counters,MicrophonePacketizer.toCarPlayMicrophoneWirePcm(buffer),c.rtpSamplesPerPacket);s.send(DatagramPacket(p,p.size,c.host,c.port));captured++;inputBytes+=buffer.size;windowPackets++;filled=0;val now=System.nanoTime();if(now-windowStart>=TimeUnit.SECONDS.toNanos(1)){log("microphone_duplex_evidence kind=${c.audioType} sentPackets=$captured windowPackets=$windowPackets inputBytes=$inputBytes windowPeak=$windowPeak windowMeanAbs=${if(windowSamples==0L)0 else windowAbs/windowSamples} source=$activeSource liveStage=${CallRouteSelfTest.liveStage()} nextRtpSequence=${counters.sequence} nextRtpTimestamp=${counters.timestamp.toLong() and 0xffffffffL} recorderState=${recorder?.recordingState} dsp=${telephonyFilter?.diagnosticSummary()?:"off"}");windowPackets=0;windowPeak=0;windowAbs=0;windowSamples=0;windowStart=now}}
+     if(filled==buffer.size){for(i in buffer.indices step 2){val sample=((buffer[i].toInt() and 255) or (buffer[i+1].toInt() shl 8)).toShort().toInt();val amp=kotlin.math.abs(sample);if(amp>windowPeak)windowPeak=amp;windowAbs+=amp;windowSamples++};voiceFilter.process(buffer);val p=MicrophonePacketizer.sealPacket(c.key,c.payloadType,counters,MicrophonePacketizer.toCarPlayMicrophoneWirePcm(buffer),c.rtpSamplesPerPacket);s.send(DatagramPacket(p,p.size,c.host,c.port));captured++;inputBytes+=buffer.size;windowPackets++;filled=0;val now=System.nanoTime();if(now-windowStart>=TimeUnit.SECONDS.toNanos(1)){log("microphone_duplex_evidence kind=${c.audioType} sentPackets=$captured windowPackets=$windowPackets inputBytes=$inputBytes windowPeak=$windowPeak windowMeanAbs=${if(windowSamples==0L)0 else windowAbs/windowSamples} source=$activeSource liveStage=${CallRouteSelfTest.liveStage()} nextRtpSequence=${counters.sequence} nextRtpTimestamp=${counters.timestamp.toLong() and 0xffffffffL} recorderState=${recorder?.recordingState} dsp=${voiceFilter.diagnosticSummary()}");windowPackets=0;windowPeak=0;windowAbs=0;windowSamples=0;windowStart=now}}
     }
    }catch(_:InterruptedException){}catch(e:Throwable){if(!stop.get())log("microphone_failed="+e.javaClass.simpleName+" detail="+e.message)}finally{stop.set(true);runCatching{releaseRecorder()}.onFailure{log("microphone_release_failed="+it.javaClass.simpleName)};socket?.close();log("microphone_stopped kind=${c.audioType} capturedPackets=$captured silentPackets=$silence")}
   }
