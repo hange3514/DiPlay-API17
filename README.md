@@ -20,6 +20,13 @@
 | **有线 CarPlay 0.44.52** | [**下载有线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/v0.44.52/DiPlay_API17_0.44.52.apk) | USB 数据线连接 iPhone，支持最高 60 FPS 配置与双指触控转发。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.52) |
 | **无线 CarPlay 0.1.117** | [**下载无线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.117/DiPlay_API17_0.1.117-auto-evidence.apk) | 实车使用绿联 CM591（`10D7:B012`），iPhone 自动加入车机的 Wi-Fi Direct 局域网。默认 20 FPS，可调至 60 FPS。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.117) |
 
+### 最新测试版
+
+| 版本 | 本次更新 | 下载 |
+| --- | --- | --- |
+| **有线 0.44.74** | 通话音量补偿、ALSA 直采回声消除、通话和回铃音连续性。增加原车弹窗、导航音质和 FPS 兼容性处理。 | [APK 与详细说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.74-call-audio-continuity-test) |
+| **无线 0.1.135** | 改进第 10 步的 iPhone 身份匹配和蓝牙回连，同步通话音量、回声消除和语音连续性优化。使用车机 Wi-Fi Direct，主要适配 CM591。 | [APK 与详细说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.135-mx9-airplay-binding-test) |
+
 ### 原生分辨率测试版
 
 - **有线 0.44.63** 随车机屏幕自动设置投屏、解码、显示和触控尺寸，并区分画面解码失败和等待首帧超时。[下载 APK 与测试说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.63-native-resolution-test)
