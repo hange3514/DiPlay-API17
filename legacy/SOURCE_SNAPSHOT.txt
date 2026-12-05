@@ -1,2 +1,3 @@
-DiPlay API17 wired 0.44.74
-Source for the APK attached to the GitHub Release with this tag.
+DiPlay API17 wired 0.44.75
+Source for the APK attached to the GitHub Release v0.44.75.
+APK versionName 0.44.75-app-voice-playout, versionCode 210.

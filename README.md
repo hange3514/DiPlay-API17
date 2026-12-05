@@ -1,59 +1,69 @@
-# DiPlay API 17 兼容性移植
+# DiPlay API 17 · 有线和无线 CarPlay
 
-本仓库是基于 [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay) 的 Android API 17 有线和无线 CarPlay 移植，项目代码遵循 GPL-3.0。公开源码和版本 APK 发布在 GitHub Releases。
+基于 [DiPlay](https://github.com/shihabal3amri/DiPlay) 的 Android 4.2.2（API 17）车机移植，兼顾开机自动连接、原车音频和方向盘按键。项目代码按 GPL-3.0 发布。
 
-## 开机自动连接，无需 VPN 授权
+## 正式版下载
 
-**本项目在应用内处理 CarPlay 所需的通信。有线和无线版都无需建立 Android 系统 VPN，车机重启后也不会再出现 VPN 授权弹窗。**
-
-- **有线插线即连。** 应用内的 lwIP 协议栈直接处理 USB NCM 链路上的 IPv6、TCP 和 UDP，投屏会话走应用内套接字。开启自动连接并完成首次授权后，车机开机即可检测 iPhone，插上数据线就自动进入投屏。
-- **无线上车自动连接。** 应用内的 USB 蓝牙协议栈负责外置适配器的配对，并通过 iAP2 引导 iPhone 加入车机建立的 Wi-Fi Direct 局域网。画面、声音和控制直接走 Wi-Fi。首次配对并成功投屏后，保持适配器插着、iPhone 的蓝牙和 Wi-Fi 开启，车机开机就会自动尝试连接。
-
-初次使用请按系统提示完成 USB 访问授权和 iPhone 端确认。无线版在支持 Wi-Fi Direct 的 MX9A0 车机上默认使用该模式。请关闭车机系统热点，车机移动数据可以保持开启。
-
-## 下载 DiPlay
-
-| 版本 | 下载 | 连接与安装 |
+| 版本 | 下载和说明 | 适用方式 |
 | --- | --- | --- |
-| **有线 CarPlay 0.44.52** | [**下载有线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/v0.44.52/DiPlay_API17_0.44.52.apk) | USB 数据线连接 iPhone，支持最高 60 FPS 配置与双指触控转发。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.52) |
-| **无线 CarPlay 0.1.117** | [**下载无线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.117/DiPlay_API17_0.1.117-auto-evidence.apk) | 实车使用绿联 CM591（`10D7:B012`），iPhone 自动加入车机的 Wi-Fi Direct 局域网。默认 20 FPS，可调至 60 FPS。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.117) |
+| **有线 0.44.75** | [**下载 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/v0.44.75/DiPlay_API17_0.44.75-app-voice-playout.apk) · [发布说明及校验文件](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.75) | iPhone 通过 USB 数据线连接。改善双向语音、通话和原车兼容性。 |
+| **无线 0.1.148** | [**下载 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.148/DiPlay_API17_0.1.148-phone-enrollment-test.apk) · [发布说明及校验文件](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.148) | USB 蓝牙适配器配合车机 Wi-Fi Direct。修复多 iPhone 自动切换。 |
 
-**反馈只填问题。** 两版都会自动把可读取的原厂车型代码、固件版本、ALSA 声卡与采集路径、通话诊断和方向盘事件放进同一份报告。停车复现问题后，在车机里写一句现象并提交即可。 [反馈与隐私](docs/COMPATIBILITY_TESTING.md)
+两个 APK 都支持 **Android 4.2.2 / API 17、ARMv7**。同签名的旧版可以覆盖安装。GitHub 提供与各自在线更新通道相同的安装包，已更新至上表版本的用户无需重新安装。无线包保留实车验证时的版本名后缀。
 
-## 适配交流
+[历史版本与测试版](https://github.com/hange3514/DiPlay-API17/releases) · [完整更新记录](CHANGELOG.md)
 
-**QQ群「就是耍」 · `1078069411`**。用 QQ 扫下方二维码，或搜索群号加入。
+**QQ群「就是耍」 · `1078069411`**。用 QQ 扫码或搜索群号加入，欢迎交流不同车型的适配情况。
 
-<a href="docs/images/qq-group-1078069411.jpg"><img src="docs/images/qq-group-1078069411.jpg" width="230" alt="QQ群「就是耍」1078069411 的加群二维码"></a>
+<a href="docs/images/qq-group-1078069411.jpg"><img src="docs/images/qq-group-1078069411.jpg" width="230" alt="QQ群「就是耍」1078069411 的加群二维码"></a> [提交问题与日志](#适配交流与问题反馈)
 
-欢迎其他车型用户在群里交流。遇到通话无声或方向盘按键异常，可在车机复现后提交问题描述。我有时间会根据收到的诊断排查适配。
+## 开机自动连接，全程免系统 VPN
 
-## 实测车型
+- **有线。** 首次插线时，允许 DiPlay 访问 USB 设备，并在 iPhone 上确认 CarPlay。若车机弹出图库访问 iPhone 的窗口，选择「取消」。开启自动连接后，车机会在开机时检测设备，插入哪台 iPhone 就连接哪台。
+- **无线。** 插入外置 USB 蓝牙适配器，保持 iPhone 蓝牙和 Wi-Fi 开启，并在两端完成首次配对和 CarPlay 确认。投屏所需的 Wi-Fi Direct 群组由支持该能力的车机创建，iPhone 自动加入。使用前关闭车机普通热点，车载移动数据可以保持开启。推荐实测使用过的绿联 CM591（USB ID `10D7:B012`）。
+- **在应用内处理网络。** 有线版将 USB NCM 上的 IPv6、TCP、UDP 交给 APK 内的 lwIP 协议栈。无线版使用车机 Wi-Fi Direct 的本地链路。两种方式在日常使用时均无需创建 Android 系统 VPN 或重复确认 VPN 授权。
 
-有线和无线版目前都只在下图这台 **2018 款比亚迪宋 DM** 上实测。车机为 Freescale MX9A0、Android 4.2.2 / API 17、1024 × 600，手机为 iPhone 15 Pro Max / iOS 26.2.1。无线版实测使用绿联 CM591，CM390 代码参考上游项目，尚未实车测试。
+## 两个正式版的功能
 
-<img src="docs/images/tested-byd-song-dm-2018.png" width="520" alt="有线和无线 CarPlay 实测车辆，白色 2018 款比亚迪宋 DM">
+### 有线 0.44.75
 
-## 更正与致歉
+- **统一麦克风处理。** 电话、Siri 和应用语音会话在相应采集模式下共享麦克风处理逻辑。支持 ALSA 直采的车机使用回声消除和降噪，减少应用内扬声器声音回灌。
+- **改善双向语音的起播和连续性。** 已实际协商麦克风输入的兼容 PCM 语音流按语音播放处理，使用相应的起播缓冲和短时丢包恢复。导航提示继续使用其原有音频策略。保留通话回铃、挂断后媒体恢复和相对媒体音量的通话补偿。
+- **兼容原车界面与导航音质。** 原车空调等界面受全屏投屏影响时，可打开「原车弹窗 → 保留系统栏」。匹配的 ATC8317 车机可使用「导航音质」对照。
+- **显示和按键。** 投屏分辨率随可用的车机屏幕参数自动适配。默认请求 **60 FPS**，支持 15、20、25、30、40、50、60 FPS。画面支持 H.264 硬解适配、卡顿后的关键帧恢复和双指触控转发。显示首帧后接管可用的方向盘媒体键，退出时交还系统。
 
-我此前把自己的车辆年款误写为 2017 款。经重新确认，实际测试车辆是 **2018 款比亚迪宋 DM**。此前错误说明可能误导读者，我为此郑重致歉，相关车型信息现已同步更正。
+### 无线 0.1.148
 
-## 0.44.51 有线版更新摘要
+- **多台 iPhone 自动选择。** 多台已配对手机同时在场时优先尝试上次成功投屏的手机。它不在场或连接失败时，自动尝试其他已配对手机。日常切换无需在车机上选择手机。
+- **修复第 10 步卡住。** 当两台手机的历史 AirPlay 身份记录重叠时，核对当前蓝牙连接、投屏邀请确认、AirPlay 验签与传输身份。首次出画后为当前手机保存自己的绑定，保留其他手机的配对记录。本次已有用户反馈多手机切换恢复正常。
+- **无线连接与双向语音。** 外置 USB 蓝牙负责配对和发起 CarPlay，画面、声音及触控通过车机 Wi-Fi。车载音频保留通话补偿、ALSA 直采回声消除和双向语音缓冲。支持的车型可同步大灯日夜状态及可读取的定位辅助数据。
+- **显示和按键。** 支持按屏幕参数适配投屏分辨率、H.264 硬解适配、双指触控和方向盘媒体键。默认请求 **20 FPS**，可选 15、20、30、40、50、60 FPS。
 
-- 移植无线版的 H.264 硬解优先、解码队列与画面节奏优化，增加车机画面测试与推荐配置。
-- 投屏尺寸为 1024 × 600，默认使用 60 FPS，可切换到 15、20、30、40 或 50 FPS。
-- 支持同时向 iPhone 转发两个触点。兼容的 CarPlay 地图应用可在车机屏幕上双指缩放。
+### 画面与声音设置
 
-60 FPS 和高德地图双指缩放已在上述车辆的无线 0.1.109 上实测通过。有线版新增功能的实车验证状态见 [0.44.51 发布说明](docs/RELEASE_0.44.51.md)。
+- 投屏界面按返回键进入控制面板。可使用「画面帧率」选择下次连接的请求帧率，或运行自动对比。测试分别统计 iPhone 来帧、车机解码后提交屏幕的帧数和长间隔。实际显示效果取决于手机、车机解码器和网络。
+- 「通话音量补偿」以系统媒体音量为基准，范围 **−12 至 +12 dB**，默认为 0 dB。对应用可取得的播放参考信号进行回声消除。支持独立导航流的车机可分开调节导航和媒体音量。
 
-## 隐私与发布内容
+## 实测车型和兼容性
 
-兼容性报告会上传到维护者的私人服务器。报告可能包含车机型号及 Android 版本、用户描述、USB 接口特征、按键码、连接阶段日志和用户手动确认的测试结果。介意上传到私人服务器的用户请勿提交报告。详见 [`docs/COMPATIBILITY_TESTING.md`](docs/COMPATIBILITY_TESTING.md)。
+维护者用下图这台 **2018 款比亚迪宋 DM** 测试了有线与无线移植。车机为 Freescale MX9A0、Android 4.2.2 / API 17、固件 `V4.2.2.30.170830`、屏幕 1024 × 600。手机为 **iPhone 15 Pro Max / iOS 26.2.1**，无线使用 **绿联 CM591**。CM390 支持参考上游代码，尚无本项目的实车验证。
 
-公开源码不包含私人服务器令牌、签名密钥或离线 MFi 身份文件。公开 APK 按维护者决定包含运行所需的上游来源附件身份；来源说明见 [`docs/AUTH_PROVENANCE.md`](docs/AUTH_PROVENANCE.md)。这不代表 Apple 认证或额外分发授权，也不保证未来 iOS 版本或其他车型可用。
+- 有线 0.44.75 通过 **573 项本地回归**及 API 17 签名校验。上文车型信息为项目的实车参考环境。
+- 无线 0.1.148 通过 **227 项本地回归**及 API 17 签名校验，已收到多 iPhone 切换正常的实车反馈。
 
-## 构建
+同车型的车机固件、声卡、方向盘按键路径和 Wi-Fi 能力可能不同。以上为当前已确认的验证范围。
 
-- 有线源码在 [`v0.44.52` 标签的 `legacy/`](https://github.com/hange3514/DiPlay-API17/tree/v0.44.52/legacy)，参见[有线构建说明](docs/BUILD.md)。
-- 无线源码在 [`wireless-v0.1.117` 标签的 `legacy-wireless/`](https://github.com/hange3514/DiPlay-API17/tree/wireless-v0.1.117/legacy-wireless)，参见[无线构建说明](https://github.com/hange3514/DiPlay-API17/blob/wireless-v0.1.117/legacy-wireless/BUILD.md)。
-- API 17 编译所需工具链及 Android SDK 组件需自行准备。自签名 APK 要和车机上已有版本签名一致才能覆盖安装。 [历史版本](https://github.com/hange3514/DiPlay-API17/releases)
+<img src="docs/images/tested-byd-song-dm-2018.png" width="520" alt="实测车辆，白色 2018 款比亚迪宋 DM">
+
+我此前把实测车辆误写为 2017 款，实际为 **2018 款**。此前说明可能误导读者，在此致歉。
+
+## 适配交流与问题反馈
+
+停车后复现问题，在有线版点「问题反馈」，在无线版点「提交日志」。用户填写现象即可，程序会附带能读取的车机、固件、ALSA、按键和连接证据。经用户确认后，报告发送至维护者的私人服务器。可按需选择附带车机上可读取的原厂 CarLife 安装包，无线诊断还可选择短时测试录音。 [反馈与隐私说明](docs/COMPATIBILITY_TESTING.md)
+
+## 对应源码与构建
+
+- [有线 0.44.75 源码](https://github.com/hange3514/DiPlay-API17/tree/v0.44.75/legacy) · [有线构建](https://github.com/hange3514/DiPlay-API17/blob/v0.44.75/docs/BUILD.md)
+- [无线 0.1.148 源码](https://github.com/hange3514/DiPlay-API17/tree/wireless-v0.1.148/legacy-wireless) · [无线构建](https://github.com/hange3514/DiPlay-API17/blob/wireless-v0.1.148/legacy-wireless/BUILD.md) · [无线第三方组件](https://github.com/hange3514/DiPlay-API17/blob/wireless-v0.1.148/legacy-wireless/THIRD_PARTY_NOTICES.md)
+
+构建者在本机提供 Android 工具链、签名和有权使用的附件身份材料。公开源码排除私人服务器令牌、签名密钥和离线身份文件。公开 APK 沿用上游实验性附件材料。 [附件身份来源](docs/AUTH_PROVENANCE.md)
