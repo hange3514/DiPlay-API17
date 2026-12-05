@@ -37,3 +37,7 @@ GitHub Release `v0.44.49-usb-reattach-focus-beta` 中的 APK 也包含上述同�
 ## 无线 Wi-Fi Direct 兼容性测试版 `wireless-v0.1.127-wifi-direct-compat`
 
 APK 继续使用与上一公开无线版相同的两份附件身份资源。公开构建使用构建者在本机准备的签名和附件身份。
+
+## 无线正式版 `wireless-v0.1.148`
+
+发行 APK 与实车验证及车机在线更新所使用的 APK 字节一致。与此前公开的无线 0.1.135 APK 对比，APK 内 `assets/` 文件逐字节相同，包括上表记录的附件证书与身份材料。源码归档排除附件身份文件和 APK 签名凭据。

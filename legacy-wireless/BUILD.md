@@ -1,6 +1,6 @@
 # DiPlay 无线 API 17 构建说明
 
-此目录对应 `0.1.135-mx9-airplay-binding-test`，包名为 `local.headunit.diplay.hybrid`，versionCode 为 `136`。公开构建脚本用环境变量读取本地工具链和签名配置。
+此目录对应 `0.1.148-phone-enrollment-test`，包名为 `local.headunit.diplay.hybrid`，versionCode 为 `149`。公开构建脚本用环境变量读取本地工具链和签名配置。
 
 ## 构建输入
 
@@ -13,4 +13,4 @@
 
 - 构建定点通话回声消除库后，将 `DIPLAY_CALL_ECHO_NATIVE` 指向生成的 ARMv7 动态库。[原生库构建步骤](native/call-echo/README.md)
 
-在此目录运行 `python build.py`。APK 位于 `dist/`，中间产物和本地编译输出位于 `build/`。发行 APK 和校验值见 [无线发布说明](../docs/WIRELESS_0.1.135.md)。
+在此目录运行 `python build.py`。APK 位于 `dist/`，中间产物和本地编译输出位于 `build/`。发行 APK 和校验值见 [无线发布说明](../docs/WIRELESS_0.1.148.md)。

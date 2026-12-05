@@ -41,6 +41,7 @@ internal class HybridWirelessHandoff(
     private val onTunnelReady: () -> Unit = {},
     private val onCallState: (Iap2Frame) -> Unit = {},
     private val locationProvider: () -> Iap2LocationProvider? = { null },
+    private val canSendBootstrapInvitation: () -> Boolean = { true },
     private val report: (String, JSONObject) -> Unit,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
@@ -66,6 +67,7 @@ internal class HybridWirelessHandoff(
         report = report,
         ipv6Address = ipv6Address,
         phoneBluetoothAddress = phoneBluetoothAddress,
+        canSendBootstrapInvitation = canSendBootstrapInvitation,
     )
 
     val tunnelReady: Boolean get() = !closed.get() && readyTunnelOwner.get()?.isClosed == false
@@ -93,7 +95,11 @@ internal class HybridWirelessHandoff(
         }, "hybrid-discovery-start").apply { isDaemon = true; start() }
     }
 
-    fun beginPhoneHandoff() { discovery.get()?.beginPhoneHandoff() }
+    fun beginPhoneHandoff(deadlineNanos: Long) {
+        discovery.get()?.beginPhoneHandoff(deadlineNanos)
+    }
+
+    val sentBootstrapInvitation: Boolean get() = discovery.get()?.sentBootstrapInvitation == true
 
     fun stopPhoneHandoff() {
         discovery.get()?.stopPhoneHandoff()

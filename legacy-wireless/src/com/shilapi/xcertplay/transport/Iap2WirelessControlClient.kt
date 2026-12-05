@@ -7,6 +7,7 @@ import com.shilapi.xcertplay.iap2.session.Iap2Session
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import com.shilapi.xcertplay.iap2.wire.Iap2ProtocolException
 import com.shilapi.xcertplay.mfi.Iap2MfiAuthenticationClient
+import com.shilapi.xcertplay.mfi.Iap2MfiPeerFailure
 import java.io.IOException
 import kotlin.math.min
 
@@ -18,10 +19,14 @@ import kotlin.math.min
  * The caller retains ownership of [session]. While [run] is active it is the only receiver and
  * forwards each non-control CSM frame to [onIncoming].
  */
-class Iap2WirelessControlClient(
+class Iap2WirelessControlClient internal constructor(
     private val session: Iap2Session,
     private val mfi: Iap2MfiAuthenticationClient,
+    private val nowNanos: () -> Long,
 ) {
+    constructor(session: Iap2Session, mfi: Iap2MfiAuthenticationClient) :
+        this(session, mfi, System::nanoTime)
+
     fun run(
         identification: Iap2IdentificationConfig,
         endpoint: Iap2WirelessCarPlayEndpoint,
@@ -41,6 +46,12 @@ class Iap2WirelessControlClient(
         alternateEndpoint: Iap2WirelessCarPlayEndpoint? = null,
         // Runs before every permitted 0x5703 response so stale access point credentials can be rejected.
         beforeWifiConfiguration: () -> Unit = {},
+        // A first Bluetooth bootstrap needs 0x5703 and 0x4301 before optional updates.
+        prioritizeBootstrap: Boolean = false,
+        // False is meaningful only when a decoded wireless availability message actually reports it.
+        onWirelessAvailabilityChanged: (Boolean) -> Unit = {},
+        // A Bluetooth owner may give up this attempt once the phone explicitly declines CarPlay.
+        onExplicitBluetoothUnavailable: (() -> Boolean)? = null,
     ): Iap2WirelessControlResult {
         require(timeoutMillis == NO_TIMEOUT_MILLIS || timeoutMillis in 1..MAX_TIMEOUT_MILLIS) {
             "timeoutMillis must be in 1..$MAX_TIMEOUT_MILLIS or NO_TIMEOUT_MILLIS"
@@ -51,24 +62,45 @@ class Iap2WirelessControlClient(
         if (identified.vehicleStatusEnabled != identification.vehicleStatusEnabled) {
             onProgress("iap2 no battery reading: not declaring an electric vehicle")
         }
-        Iap2IdentificationClient(session).identify(identified, authenticationDeadline.requireRemaining(), onProgress)
+        try {
+            Iap2IdentificationClient(session).identify(identified, authenticationDeadline.requireRemaining(), onProgress)
+        } catch (error: IphoneUsbException.TimedOut) {
+            throw Iap2WirelessBootstrapPeerFailure(error)
+        } catch (error: Iap2IdentificationException.Rejected) {
+            throw Iap2WirelessBootstrapPeerFailure(error)
+        }
         onProgress("iap2 identification accepted")
         var stage = Iap2WirelessControlStage.IDENTIFIED
 
-        mfi.run(session, authenticationDeadline.requireRemaining(), onProgress)
+        try {
+            mfi.run(session, authenticationDeadline.requireRemaining(), onProgress)
+        } catch (error: Iap2MfiPeerFailure) {
+            throw Iap2WirelessBootstrapPeerFailure(error)
+        }
         stage = Iap2WirelessControlStage.AUTHENTICATED
         onProgress("iap2 authentication accepted")
 
-        val deadline = WirelessControlDeadline(timeoutMillis)
-        for (subscription in Iap2WiredControlClient.subscriptions()) {
-            session.send(subscription, deadline.requireRemaining())
-        }
-        stage = Iap2WirelessControlStage.SUBSCRIBED
-        onProgress("iap2 subscriptions sent")
-        onReady()
+        val deadline = WirelessControlDeadline(timeoutMillis, nowNanos)
+        val subscriptions = WirelessBootstrapSubscriptions(prioritizeBootstrap, nowNanos)
 
         fun sendControl(frame: Iap2Frame) {
-            session.send(frame, deadline.requireRemaining(keepAliveAfterDeadline))
+            val remaining = deadline.remainingMillis(keepAliveAfterDeadline)
+            if (remaining == 0L) {
+                throw ControlSendEnded(Iap2WirelessControlTerminal.TIMED_OUT, frame.messageId)
+            }
+            try {
+                session.send(frame, remaining)
+            } catch (error: IOException) {
+                if (!session.isClosed) throw error
+                throw ControlSendEnded(Iap2WirelessControlTerminal.CHANNEL_CLOSED, frame.messageId, error)
+            }
+        }
+
+        fun sendSubscriptionsIfDue() {
+            if (subscriptions.sendIfDue(::sendControl)) {
+                stage = later(stage, Iap2WirelessControlStage.SUBSCRIBED)
+                onProgress("iap2 subscriptions sent")
+            }
         }
 
         var forwardedFrames = 0
@@ -80,8 +112,20 @@ class Iap2WirelessControlClient(
         var wifiConfigurationRequested = false
         var wifiConfigurationRefreshedForRetry = false
         var wirelessCarPlayAvailableSeen = false
-        var wirelessAvailable: Boolean? = null
+        val invitationGate = WirelessBootstrapInvitation(nowNanos)
         var retryAtNanos: Long? = null
+
+        fun result(terminal: Iap2WirelessControlTerminal) = Iap2WirelessControlResult(
+            terminal, stage, forwardedFrames, wifiConfigurationsSent, carPlayStartSessionsSent,
+            transportNotificationSeen, postTransportWiFiConfigurationsSent, wirelessCarPlayAvailableSeen,
+            invitationGate.explicitlyUnavailable,
+        )
+
+        fun endExplicitlyUnavailableBootstrap(channelClosed: Boolean): Boolean {
+            val onUnavailable = onExplicitBluetoothUnavailable ?: return false
+            if (canInviteOverBluetooth == null || carPlayStartSessionsSent != 0) return false
+            return invitationGate.tryYieldUnavailable(channelClosed, onUnavailable)
+        }
         val location = Iap2LocationReporter(locationProvider, onProgress)
         val vehicleStatus = Iap2VehicleStatusReporter(vehicleStatusProvider, onProgress)
 
@@ -100,6 +144,7 @@ class Iap2WirelessControlClient(
             beforeWifiConfiguration()
             sendControl(accessoryWiFiConfiguration(endpoint))
             wifiConfigurationsSent++
+            subscriptions.onWifiConfigurationQueued()
             if (transportNotificationSeen) {
                 postTransportWiFiConfigurationsSent++
                 stage = later(stage, Iap2WirelessControlStage.POST_TRANSPORT_WIFI_CONFIG_SENT)
@@ -112,7 +157,7 @@ class Iap2WirelessControlClient(
 
         fun sendCarPlayInvitation(): Boolean {
             if (canInviteOverBluetooth != null &&
-                (wirelessAvailable == false || session.isClosed || !canInviteOverBluetooth())
+                (!invitationGate.wirelessAvailable || session.isClosed || !canInviteOverBluetooth())
             ) return false
 
             val first = carPlayStartSessionsSent == 0
@@ -135,8 +180,9 @@ class Iap2WirelessControlClient(
             )
             stage = later(stage, Iap2WirelessControlStage.CARPLAY_START_SENT)
             carPlayStartSessionsSent++
+            subscriptions.onStartSessionQueued()
             if (first && canInviteOverBluetooth != null) {
-                retryAtNanos = System.nanoTime() + START_SESSION_RETRY_NANOS
+                retryAtNanos = nowNanos() + START_SESSION_RETRY_NANOS
             }
             onProgress(
                 if (first || canInviteOverBluetooth == null) "iap2 tx=0x4301 carplay-start-session"
@@ -150,28 +196,32 @@ class Iap2WirelessControlClient(
             return true
         }
 
+        fun sendPendingBluetoothInvitation() {
+            if (carPlayStartSessionsSent == 0 && invitationGate.shouldInvite() && sendCarPlayInvitation()) {
+                invitationGate.invitationSent()
+            }
+        }
+
         try {
+            onReady()
             while (true) {
                 val remaining = deadline.remainingMillis(keepAliveAfterDeadline)
-                if (remaining == 0L) {
-                    return Iap2WirelessControlResult(
-                        Iap2WirelessControlTerminal.TIMED_OUT,
-                        stage,
-                        forwardedFrames,
-                        wifiConfigurationsSent,
-                        carPlayStartSessionsSent,
-                        transportNotificationSeen,
-                        postTransportWiFiConfigurationsSent,
-                        wirelessCarPlayAvailableSeen,
-                    )
-                }
+                if (remaining == 0L) return result(Iap2WirelessControlTerminal.TIMED_OUT)
+                sendSubscriptionsIfDue()
                 location.tick(::sendControl)
                 vehicleStatus.tick(::sendControl)
-                var pollTimeout = vehicleStatus.pollTimeout(location.pollTimeout(remaining))
+                var pollTimeout = subscriptions.limitPollTimeout(
+                    vehicleStatus.pollTimeout(location.pollTimeout(remaining)),
+                )
+                if (canInviteOverBluetooth != null && onExplicitBluetoothUnavailable != null &&
+                    carPlayStartSessionsSent == 0
+                ) {
+                    pollTimeout = invitationGate.limitPollTimeout(pollTimeout)
+                }
                 if (deadline.extendedForLiveSession) retryAtNanos = null
                 val retryAt = retryAtNanos
-                if (retryAt != null && wirelessAvailable != false) {
-                    val remainingNanos = retryAt - System.nanoTime()
+                if (retryAt != null && invitationGate.wirelessAvailable) {
+                    val remainingNanos = retryAt - nowNanos()
                     if (remainingNanos > 0) {
                         pollTimeout = min(pollTimeout, (remainingNanos + 999_999L) / 1_000_000L)
                     } else if (sendCarPlayInvitation()) {
@@ -188,29 +238,13 @@ class Iap2WirelessControlClient(
                     null
                 }
                 if (incoming == null) {
-                    if (session.isClosed) {
-                        return Iap2WirelessControlResult(
-                            Iap2WirelessControlTerminal.CHANNEL_CLOSED,
-                            stage,
-                            forwardedFrames,
-                            wifiConfigurationsSent,
-                            carPlayStartSessionsSent,
-                            transportNotificationSeen,
-                            postTransportWiFiConfigurationsSent,
-                            wirelessCarPlayAvailableSeen,
-                        )
+                    val channelClosed = session.isClosed
+                    if (endExplicitlyUnavailableBootstrap(channelClosed)) {
+                        return result(Iap2WirelessControlTerminal.WIRELESS_UNAVAILABLE)
                     }
+                    if (channelClosed) return result(Iap2WirelessControlTerminal.CHANNEL_CLOSED)
                     if (deadline.remainingMillis(keepAliveAfterDeadline) == 0L) {
-                        return Iap2WirelessControlResult(
-                            Iap2WirelessControlTerminal.TIMED_OUT,
-                            stage,
-                            forwardedFrames,
-                            wifiConfigurationsSent,
-                            carPlayStartSessionsSent,
-                            transportNotificationSeen,
-                            postTransportWiFiConfigurationsSent,
-                            wirelessCarPlayAvailableSeen,
-                        )
+                        return result(Iap2WirelessControlTerminal.TIMED_OUT)
                     }
                     continue
                 }
@@ -242,10 +276,14 @@ class Iap2WirelessControlClient(
                                     "wireless=${availability.wireless?.available ?: "unknown"} " +
                                     "themeAssets=${availability.themeAssets?.available ?: "unknown"}",
                             )
-                            availability.wireless?.available?.let { wirelessAvailable = it }
+                            val available = availability.wireless?.available
+                            invitationGate.onAvailabilityRequest(available)
+                            if (available != null) onWirelessAvailabilityChanged(invitationGate.wirelessAvailable)
                         }
-                        if (canInviteOverBluetooth == null || carPlayStartSessionsSent == 0) {
+                        if (canInviteOverBluetooth == null) {
                             sendCarPlayInvitation()
+                        } else if (availability != null) {
+                            sendPendingBluetoothInvitation()
                         }
                     }
 
@@ -254,12 +292,16 @@ class Iap2WirelessControlClient(
                             Iap2WirelessMessages.wirelessCarPlayAvailability(incoming)
                         } catch (_: Iap2ProtocolException) {
                             onProgress("iap2 rx=0x4e0d wireless-carplay-update decode=failed")
-                            continue
+                            null
                         }
-                        wirelessAvailable = available
-                        if (available) wirelessCarPlayAvailableSeen = true
-                        onProgress("iap2 rx=0x4e0d wireless-carplay-update available=$available")
-                        // 0x4e0d reports status. The phone's 0x4300 requests StartSession.
+                        if (available != null) {
+                            invitationGate.onWirelessUpdate(available)
+                            onWirelessAvailabilityChanged(invitationGate.wirelessAvailable)
+                            if (available) wirelessCarPlayAvailableSeen = true
+                            onProgress("iap2 rx=0x4e0d wireless-carplay-update available=$available")
+                            // Status never creates a request; it can unblock one already received on 0x4300.
+                            if (available && canInviteOverBluetooth != null) sendPendingBluetoothInvitation()
+                        }
                     }
 
                     DEVICE_TRANSPORT_IDENTIFIER_NOTIFICATION -> {
@@ -297,7 +339,20 @@ class Iap2WirelessControlClient(
                         forwardedFrames++
                     }
                 }
+                // Check after processing the frame so fresh consent can clear the deadline.
+                if (endExplicitlyUnavailableBootstrap(channelClosed = false)) {
+                    return result(Iap2WirelessControlTerminal.WIRELESS_UNAVAILABLE)
+                }
             }
+        } catch (error: ControlSendEnded) {
+            val message = error.messageId.toString(16).padStart(4, '0')
+            onProgress("iap2 send interrupted: terminal=${error.terminal} messageId=0x$message")
+            if (error.terminal == Iap2WirelessControlTerminal.CHANNEL_CLOSED &&
+                endExplicitlyUnavailableBootstrap(channelClosed = true)
+            ) {
+                return result(Iap2WirelessControlTerminal.WIRELESS_UNAVAILABLE)
+            }
+            return result(error.terminal)
         } finally {
             locationProvider?.stop()
         }
@@ -407,7 +462,15 @@ enum class Iap2WirelessControlStage {
     POST_TRANSPORT_WIFI_CONFIG_SENT,
 }
 
-enum class Iap2WirelessControlTerminal { CHANNEL_CLOSED, TIMED_OUT }
+internal class Iap2WirelessBootstrapPeerFailure(cause: Throwable) : IOException(cause.message, cause)
+
+private class ControlSendEnded(
+    val terminal: Iap2WirelessControlTerminal,
+    val messageId: Int,
+    cause: IOException? = null,
+) : IOException(cause)
+
+enum class Iap2WirelessControlTerminal { CHANNEL_CLOSED, TIMED_OUT, WIRELESS_UNAVAILABLE }
 
 /** End state of the control loop only; it is not evidence of a live Wi-Fi or AirPlay session. */
 data class Iap2WirelessControlResult(
@@ -419,6 +482,7 @@ data class Iap2WirelessControlResult(
     val transportNotificationSeen: Boolean,
     val postTransportWiFiConfigurationsSent: Int,
     val wirelessCarPlayAvailableSeen: Boolean,
+    val wirelessExplicitlyUnavailable: Boolean = false,
 )
 
 /** Created only after StartSession is sent; its timestamp does not drive a timeout. */
@@ -431,6 +495,106 @@ internal fun sendStartSession(
 ) {
     send(Iap2WirelessControlClient.carPlayStartSession(endpoint))
     onSent(Iap2StartSessionSent(System.nanoTime()))
+}
+
+/**
+ * Protects the first Wi-Fi response and invitation from optional update traffic. Some phones
+ * may wait for subscriptions before sending availability, so release them after a short grace
+ * even if no invitation arrives. A Wi-Fi response extends the grace at most once.
+ */
+internal class WirelessBootstrapSubscriptions(
+    private val prioritizeBootstrap: Boolean,
+    private val nowNanos: () -> Long = System::nanoTime,
+) {
+    private var eligibleAtNanos = nowNanos() + SUBSCRIPTION_GRACE_NANOS
+    private var wifiConfigurationQueued = false
+    private var startSessionQueued = false
+    private var sent = false
+
+    fun onWifiConfigurationQueued() {
+        if (!prioritizeBootstrap || sent || wifiConfigurationQueued) return
+        wifiConfigurationQueued = true
+        eligibleAtNanos = nowNanos() + SUBSCRIPTION_GRACE_NANOS
+    }
+
+    fun onStartSessionQueued() {
+        startSessionQueued = true
+    }
+
+    fun sendIfDue(send: (Iap2Frame) -> Unit): Boolean {
+        if (sent || (!startSessionQueued && prioritizeBootstrap && eligibleAtNanos - nowNanos() > 0)) {
+            return false
+        }
+        for (frame in Iap2WiredControlClient.subscriptions()) send(frame)
+        sent = true
+        return true
+    }
+
+    fun limitPollTimeout(timeoutMillis: Long): Long {
+        if (sent || !prioritizeBootstrap || startSessionQueued) return timeoutMillis
+        val remainingNanos = (eligibleAtNanos - nowNanos()).coerceAtLeast(0)
+        val remainingMillis = (remainingNanos + 999_999L) / 1_000_000L
+        return min(timeoutMillis, remainingMillis)
+    }
+
+    private companion object {
+        const val SUBSCRIPTION_GRACE_NANOS = 4_000_000_000L
+    }
+}
+
+/** Keeps the Bluetooth StartSession request distinct from the phone's wireless enablement. */
+internal class WirelessBootstrapInvitation(private val nowNanos: () -> Long = System::nanoTime) {
+    private var pendingRequest = false
+    private var lastAvailability: Boolean? = null
+    private var explicitUnavailableAtNanos: Long? = null
+    private var lastUnavailableCheckAtNanos: Long? = null
+
+    val explicitlyUnavailable: Boolean
+        get() = explicitUnavailableAtNanos != null
+
+    val wirelessAvailable: Boolean
+        get() = !explicitlyUnavailable && lastAvailability != false
+
+    fun onAvailabilityRequest(available: Boolean?) {
+        if (available != null) lastAvailability = available
+        pendingRequest = available != false
+    }
+
+    fun onWirelessUpdate(available: Boolean) {
+        lastAvailability = available
+        explicitUnavailableAtNanos = if (available) null else explicitUnavailableAtNanos ?: nowNanos()
+        if (available) lastUnavailableCheckAtNanos = null
+    }
+
+    fun shouldInvite(): Boolean = pendingRequest && wirelessAvailable
+
+    fun invitationSent() {
+        pendingRequest = false
+    }
+
+    fun tryYieldUnavailable(channelClosed: Boolean, onUnavailable: () -> Boolean): Boolean {
+        val since = explicitUnavailableAtNanos ?: return false
+        if (channelClosed) return onUnavailable()
+        val now = nowNanos()
+        if (timeUntilUnavailableCheck(now, since) > 0L) return false
+        lastUnavailableCheckAtNanos = now
+        return onUnavailable()
+    }
+
+    fun limitPollTimeout(timeoutMillis: Long): Long {
+        val since = explicitUnavailableAtNanos ?: return timeoutMillis
+        val remaining = timeUntilUnavailableCheck(nowNanos(), since)
+        return min(timeoutMillis, ((remaining + 999_999L) / 1_000_000L).coerceAtLeast(1L))
+    }
+
+    private fun timeUntilUnavailableCheck(now: Long, since: Long): Long =
+        lastUnavailableCheckAtNanos?.let { UNAVAILABLE_RECHECK_NANOS - (now - it) }
+            ?: (UNAVAILABLE_GRACE_NANOS - (now - since))
+
+    private companion object {
+        const val UNAVAILABLE_GRACE_NANOS = 2_000_000_000L
+        const val UNAVAILABLE_RECHECK_NANOS = 250_000_000L
+    }
 }
 
 /** A bounded bring-up deadline that a proven live session can extend for ongoing control updates. */

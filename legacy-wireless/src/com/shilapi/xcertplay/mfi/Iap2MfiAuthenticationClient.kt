@@ -39,9 +39,9 @@ class Iap2MfiAuthenticationClient(
         )
         while (true) {
             val remaining = remainingMillis(deadlineNanos)
-            if (remaining == 0L) throw Iap2MfiAuthenticationException("Timed out waiting for iAP2 MFi authentication")
+            if (remaining == 0L) throw Iap2MfiPeerFailure("Timed out waiting for iAP2 MFi authentication")
             val frame = session.recv(remaining)
-                ?: throw Iap2MfiAuthenticationException("Timed out waiting for iAP2 MFi authentication")
+                ?: throw Iap2MfiPeerFailure("Timed out waiting for iAP2 MFi authentication")
             onExchange?.invoke("mfi_rx", frame.messageId, frame.payload.size)
             when (frame.messageId) {
                 REQUEST_CERTIFICATE -> {
@@ -65,7 +65,7 @@ class Iap2MfiAuthenticationClient(
                     onProgress("iap2 mfi rx=0xaa05 authentication-succeeded")
                     return
                 }
-                AUTHENTICATION_FAILED -> throw Iap2MfiAuthenticationException("iPhone sent AuthenticationFailed")
+                AUTHENTICATION_FAILED -> throw Iap2MfiPeerFailure("iPhone sent AuthenticationFailed")
                 else -> throw Iap2MfiAuthenticationException(
                     "Unexpected iAP2 MFi message 0x${frame.messageId.toString(16).padStart(4, '0')}",
                 )
@@ -122,4 +122,6 @@ class Iap2MfiAuthenticationClient(
 }
 
 /** A malformed, rejected, unexpected, or timed-out iAP2 MFi authentication exchange. */
-class Iap2MfiAuthenticationException(message: String, cause: Throwable? = null) : MfiException(message, cause)
+open class Iap2MfiAuthenticationException(message: String, cause: Throwable? = null) : MfiException(message, cause)
+
+internal class Iap2MfiPeerFailure(message: String) : Iap2MfiAuthenticationException(message)

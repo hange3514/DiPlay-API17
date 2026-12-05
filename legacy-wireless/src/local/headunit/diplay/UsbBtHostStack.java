@@ -225,6 +225,10 @@ public final class UsbBtHostStack implements Closeable {
             if (!closed && outboundWorker == worker) {
                 throw new IOException("已配对的 iPhone 蓝牙连接未能安全结束");
             }
+            if (!closed) {
+                rememberedFailure = resolveOwnedRememberedDeadline(rememberedFailure);
+                if (rememberedFailure != null) lastState = rememberedFailure.stage;
+            }
         }
         return false;
     }
@@ -349,6 +353,15 @@ public final class UsbBtHostStack implements Closeable {
                         .put("commandStatus", error.status));
             } catch (org.json.JSONException ignored) { }
         }
+    }
+
+    static OutboundFailure resolveOwnedRememberedDeadline(OutboundFailure failure) {
+        if (failure == null || !(failure.getCause() instanceof UsbBtBluetoothAdapter.RememberedProbeInterrupted)) {
+            return failure;
+        }
+        UsbBtBluetoothAdapter.ConnectionFailure deadline = new UsbBtBluetoothAdapter.ConnectionFailure(
+                "outbound_remembered_probe_deadline", -1, "Remembered Bluetooth probe exceeded its deadline", failure);
+        return new OutboundFailure(deadline.getStage(), deadline.getStatus(), deadline);
     }
 
     static final class OutboundFailure extends IOException {

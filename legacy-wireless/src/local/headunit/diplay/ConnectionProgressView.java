@@ -83,7 +83,7 @@ final class ConnectionProgressView extends View {
         boolean newAttempt = "CONNECT_START".equals(stage);
         if (newAttempt) {
             nextTitle = "准备无线 CarPlay";
-            nextDetail = "正在检查车载热点和 CM591 蓝牙适配器";
+            nextDetail = "正在检查车机 Wi-Fi 和 USB 蓝牙适配器";
             nextStep = 1;
             probeAddress = null;
         }
@@ -97,12 +97,12 @@ final class ConnectionProgressView extends View {
         }
         else if ("BT_PHONE_INQUIRY".equals(stage)) {
             nextTitle = "\u6b63\u5728\u641c\u7d22 iPhone";
-            nextDetail = "\u8bf7\u6253\u5f00 iPhone \u7684\u300c\u8bbe\u7f6e \u2192 \u84dd\u7259\u300d\u5e76\u505c\u7559\u5728\u8be5\u9875\u9762";
+            nextDetail = "车机会自动尝试可连接的手机，首次配对请在 iPhone 上确认";
             nextStep = 2;
         }
         else if ("BT_PHONE_SELECT".equals(stage)) {
-            nextTitle = "\u5728\u8f66\u673a\u4e0a\u9009\u62e9 iPhone";
-            nextDetail = "\u8bf7\u5728\u641c\u7d22\u7ed3\u679c\u4e2d\u70b9\u9009\u8981\u8fde\u63a5\u7684\u624b\u673a";
+            nextTitle = "正在识别可连接的 iPhone";
+            nextDetail = "优先尝试上次投屏成功的手机";
             nextStep = 2;
         }
         else if ("BT_PHONE_CONNECT".equals(stage)) {
@@ -122,7 +122,7 @@ final class ConnectionProgressView extends View {
         }
         else if ("CARKIT".equals(stage)) {
             nextTitle = "\u5efa\u7acb iAP2 \u63a7\u5236\u8fde\u63a5";
-            nextDetail = "\u6b63\u901a\u8fc7 CM591 \u84dd\u7259\u901a\u9053\u4e0e iPhone \u5efa\u7acb CarPlay \u63a7\u5236\u4f1a\u8bdd";
+            nextDetail = "正在通过 USB 蓝牙与 iPhone 建立 CarPlay 控制连接";
             nextStep = 3;
         }
         else if ("WIFI_WAIT".equals(stage) || "WIFI_DIRECT_FALLBACK".equals(stage)) {

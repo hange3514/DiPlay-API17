@@ -1,5 +1,7 @@
 package com.shilapi.xcertplay.airplay
 
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+
 /**
  * CarPlay pair-verify responder (accessory/server side).
  *
@@ -18,14 +20,25 @@ class PairVerify(
     private var encryptionKey: ByteArray? = null
     private var keys: ControlKeys? = null
     internal enum class Verification { NOT_STARTED, STARTED, FAILED, VERIFIED }
-    private data class VerifiedController(val identifier: String, val keyFingerprint: String)
-    @Volatile private var controller: VerifiedController? = null
+    private data class ControllerKey(val identifier: String, val publicKey: ByteArray) {
+        val fingerprint = controllerKeyFingerprint(publicKey)
+    }
+    private var preferredController: ControllerKey? = null
+    @Volatile private var controller: ControllerKey? = null
     @Volatile internal var verification = Verification.NOT_STARTED
         private set
 
     val isVerified: Boolean get() = controller != null
     val verifiedControllerId: String? get() = controller?.identifier
-    internal val verifiedControllerKeyFingerprint: String? get() = controller?.keyFingerprint
+    internal val verifiedControllerKeyFingerprint: String? get() = controller?.fingerprint
+    internal val verifiedControllerPublicKey: ByteArray? get() = controller?.publicKey?.copyOf()
+
+    /** Set before the control reader starts, using the already selected Bluetooth phone's record. */
+    internal fun preferControllerKey(identifier: String, publicKey: ByteArray) {
+        require(publicKey.size == Ed25519PublicKeyParameters.KEY_SIZE)
+        check(verification == Verification.NOT_STARTED)
+        preferredController = ControllerKey(identifier, publicKey.copyOf())
+    }
     val controlKeys: ControlKeys? get() = keys
     val shared: ByteArray? get() = sharedSecret
 
@@ -97,14 +110,23 @@ class PairVerify(
         val controllerSignature = sub[TYPE_SIGNATURE]
         if (controllerId == null || controllerSignature == null) return err(4)
 
-        val controllerLtpk = pairings.get(controllerId.toString(Charsets.UTF_8)) ?: return err(4)
+        val identifier = controllerId.toString(Charsets.UTF_8)
         val signatureData = concatBytes(clientEphemeralPublicKey, controllerId, ownEphemeralPublicKey)
-        if (!AirPlayCrypto.ed25519Verify(controllerLtpk, signatureData, controllerSignature)) return err(4)
+        fun verifies(key: ByteArray): Boolean =
+            key.size == Ed25519PublicKeyParameters.KEY_SIZE &&
+                AirPlayCrypto.ed25519Verify(key, signatureData, controllerSignature)
+        val preferred = preferredController?.takeIf { it.identifier == identifier }
+        val verified = preferred?.takeIf { verifies(it.publicKey) }
+            ?: pairings.get(identifier)
+                ?.takeUnless { preferred?.publicKey?.contentEquals(it) == true }
+                ?.takeIf(::verifies)
+                ?.let { ControllerKey(identifier, it) }
+            ?: return err(4)
 
         val readKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_WRITE_KEY_INFO.asciiBytes())
         val writeKey = AirPlayCrypto.hkdfSha512(shared, CONTROL_SALT.asciiBytes(), CONTROL_READ_KEY_INFO.asciiBytes())
         keys = ControlKeys(readKey, writeKey)
-        controller = VerifiedController(controllerId.toString(Charsets.UTF_8), controllerKeyFingerprint(controllerLtpk))
+        controller = verified
         verification = Verification.VERIFIED
         return Tlv8Codec.encode(listOf(Tlv8Item(TYPE_STATE, byteArrayOf(4))))
     }

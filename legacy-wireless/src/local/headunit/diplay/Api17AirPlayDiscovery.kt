@@ -36,23 +36,25 @@ internal class Api17AirPlayDiscovery(
     private val identity: AirPlayIdentity,
     private val ipv6Address: Inet6Address? = null,
     private val phoneBluetoothAddress: () -> String? = { null },
+    private val canSendBootstrapInvitation: () -> Boolean = { true },
     private val report: (String, JSONObject) -> Unit,
 ) : Closeable {
     private val appContext = context.applicationContext ?: context
     private var multicastLock: WifiManager.MulticastLock? = null
     private val closed = AtomicBoolean(false)
     private val transportReady = AtomicBoolean(false)
-    private val handoffRequested = AtomicBoolean(false)
+    private val handoffDeadlineNanos = AtomicReference<Long?>(null)
     private val handoffStarted = AtomicBoolean(false)
     private val handoffFinished = AtomicBoolean(false)
     private val activeProbe = AtomicReference<Socket?>(null)
+    val sentBootstrapInvitation: Boolean get() = bootstrapInvitationSent.get()
+    private val bootstrapInvitationSent = AtomicBoolean(false)
     private val phoneResume = AtomicReference<TargetedCarPlayResume?>(null)
     private val controlWorker = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "hybrid-carplay-control-discovery").apply { isDaemon = true }
     }
     // The control worker owns candidates. Only interface-bound Bonjour exposes the paired phone TXT on API 17.
     private val candidates = LinkedHashMap<String, ControlCandidate>()
-    private var handoffDeadlineNanos = 0L
     private val queryCount = AtomicInteger()
     private val responseCount = AtomicInteger()
     private val announceCount = AtomicInteger()
@@ -228,16 +230,15 @@ internal class Api17AirPlayDiscovery(
     }
 
     /** Advertisements may start early, but the phone's control service is contacted only after iAP2 auth. */
-    fun beginPhoneHandoff() {
-        handoffRequested.set(true)
+    fun beginPhoneHandoff(deadlineNanos: Long) {
+        handoffDeadlineNanos.compareAndSet(null, deadlineNanos)
         launchPhoneHandoff()
     }
 
     private fun launchPhoneHandoff() {
-        if (!transportReady.get() || !handoffRequested.get() || closed.get() || handoffFinished.get() ||
+        if (!transportReady.get() || handoffDeadlineNanos.get() == null || closed.get() || handoffFinished.get() ||
             !handoffStarted.compareAndSet(false, true)) return
         postControl {
-            handoffDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDOFF_TIMEOUT_MILLIS)
             nextControlQueryNanos = System.nanoTime()
             emit("control_handoff_started", true)
             controlTick()
@@ -470,8 +471,9 @@ internal class Api17AirPlayDiscovery(
 
     private fun controlTick() {
         if (closed.get() || handoffFinished.get()) return
+        val deadline = handoffDeadlineNanos.get() ?: return
         val tickStartedAt = System.nanoTime()
-        if (tickStartedAt - handoffDeadlineNanos >= 0L) {
+        if (tickStartedAt - deadline >= 0L) {
             emit("control_handoff_expired", false)
             stopPhoneHandoff()
             return
@@ -483,7 +485,7 @@ internal class Api17AirPlayDiscovery(
         val ready = candidates.values.filter {
             it.probeAttempts < MAX_PROBE_ATTEMPTS && now - it.retryAtNanos >= 0L
         }.minByOrNull { it.probeAttempts }
-        if (ready != null && probeAttemptCount.get() < MAX_TOTAL_PROBES) {
+        if (ready != null && canSendBootstrapInvitation() && probeAttemptCount.get() < MAX_TOTAL_PROBES) {
             val attempt = probeAttemptCount.incrementAndGet()
             ready.probeAttempts++
             // HTTP 2xx confirms the request, but the iPhone may still never open an AirPlay session.
@@ -585,8 +587,12 @@ internal class Api17AirPlayDiscovery(
         val ipv6 = host is Inet6Address
         val localAddress = if (ipv6) advertisedIpv6Address ?: return false else address
         val family = if (ipv6) "ipv6" else "ipv4"
-        val deadline = resume?.deadlineNanos ?: handoffDeadlineNanos
-        fun pending() = !closed.get() && (if (resume == null) !handoffFinished.get() else phoneResume.get() === resume)
+        val deadline = resume?.deadlineNanos ?: handoffDeadlineNanos.get() ?: return false
+        fun pending() = !closed.get() && System.nanoTime() - deadline < 0L && if (resume == null) {
+            !handoffFinished.get() && canSendBootstrapInvitation()
+        } else {
+            phoneResume.get() === resume
+        }
         if (resume == null && host is Inet4Address && synchronized(peerLock) {
                 refreshPeerIdentity()
                 ipv4Peers[host]?.endpoints(elapsedMillis())?.none { it.port == port } != false
@@ -609,8 +615,10 @@ internal class Api17AirPlayDiscovery(
                 "AirPlay-Receiver-Device-ID: $deviceId\r\n" +
                 "Connection: close\r\n\r\n"
             val output = probe.getOutputStream()
+            if (!pending()) return false
             output.write(request.toByteArray(ASCII))
             output.flush()
+            if (resume == null) bootstrapInvitationSent.set(true)
             val line = readStatusLine(probe, replyDeadline)
             if (!pending()) return false
             val code = HTTP_STATUS.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -795,7 +803,6 @@ internal class Api17AirPlayDiscovery(
         const val RESUME_DNS_QUERIES = 3
         const val RESUME_DNS_QUERIES_AFTER_AP = 9
         const val RESUME_QUERY_INTERVAL_MS = 300L
-        const val HANDOFF_TIMEOUT_MILLIS = 20_000L
         const val RETRY_DELAY_NANOS = 1_500_000_000L
         const val ACCEPTED_PROBE_RETRY_DELAY_NANOS = 3_000_000_000L
         const val CONTROL_QUERY_INTERVAL_NANOS = 1_500_000_000L

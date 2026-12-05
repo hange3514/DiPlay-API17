@@ -18,6 +18,7 @@ data class AudioFormat(
     val payloadType: Int,
     val audioType: String = "media",
     val rtpClockRate: Int = sampleRate,
+    val duplexSpeech: Boolean = false,
 )
 
 /**

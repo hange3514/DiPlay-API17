@@ -1,4 +1,4 @@
-"""Build the pinned fixed-point libopus uplink encoder for Android API 17."""
+"""Build pinned fixed-point libopus for Android API 17 encoding and decoding."""
 
 import argparse
 import hashlib
@@ -16,7 +16,8 @@ OPUS_SHA256 = "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
 LIBRARY = ROOT / "build/libdiplay_mic_opus.so"
 JNI_EXPORTS = tuple(
     "Java_local_headunit_diplay_NativeUplinkOpus_" + method
-    for method in ("nativeCreate", "nativeEncode", "nativeSetComplexity", "nativeDestroy")
+    for method in ("nativeCreate", "nativeEncode", "nativeSetComplexity", "nativeDestroy",
+                   "nativeCreateDecoder", "nativeDecode", "nativeResetDecoder", "nativeDestroyDecoder")
 )
 
 
@@ -81,7 +82,7 @@ def build(archive):
             if symbol.encode("ascii") + b"\x00" not in data:
                 raise ValueError("Missing JNI export " + symbol)
         LIBRARY.write_bytes(data)
-        print(f"{LIBRARY.name}: {len(data)} bytes, ARM ELF32, 4 JNI methods")
+        print(f"{LIBRARY.name}: {len(data)} bytes, ARM ELF32, {len(JNI_EXPORTS)} JNI methods")
 
 
 def main():

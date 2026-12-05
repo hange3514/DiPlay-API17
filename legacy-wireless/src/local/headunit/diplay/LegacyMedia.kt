@@ -465,15 +465,17 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
  @Synchronized override fun onMicrophoneStarted(id:AudioStreamId,config:MicrophoneConfig){if(closed.get())return;val previous=microphones.values.toList();for(m in previous)m.close();check(previous.all{it.released()}){"Previous microphone is still releasing"};microphones.clear();microphones[id]=Microphone(config,routing?.captureContext()?.let{AudioRouting.secondMusic(it)==10}?:false)}
  @Synchronized override fun onMicrophoneStopped(id:AudioStreamId){microphones.remove(id)?.close()}
  inner class AudioOutput(id:AudioStreamId,private val f:com.shilapi.xcertplay.airplay.AudioFormat,private val ownsCallMode:Boolean):Closeable {
-  val role=LegacyAudioPolicy.role(id.type,f.audioType)
+  val role=LegacyAudioPolicy.role(id.type,f.audioType,f.duplexSpeech)
   private var stream=routing?.stream(role)?:AudioManager.STREAM_MUSIC
   private var playing=false;private val navigationActivity=NavigationActivity()
   private val music=role=="media"
   private val realtime=id.type!=BufferedAudioStream.STREAM_TYPE
   private val realtimeMusic=music&&realtime
   private val alertAudio=f.audioType.equals("alert",ignoreCase=true)
-  private val protectedSpeech=realtime&&!music&&(ownsCallMode||alertAudio)
-  private val speechTiming=if(realtime&&!music)SpeechPlayoutTuning(if(alertAudio)"call" else role)else null
+  private val opusPlayback=f.codec==AudioCodecKind.OPUS
+  private val callProcessing=ownsCallMode||f.duplexSpeech
+  private val protectedSpeech=realtime&&!music&&(callProcessing||alertAudio)
+  private val speechTiming=if(realtime&&!music)SpeechPlayoutTuning(if(alertAudio||f.duplexSpeech)"call" else role)else null
   private val stop=AtomicBoolean(false)
   // A full 700 ms target can contain 280 short Opus frames. The independent byte cap also bounds LPCM.
   private val queue=when{
@@ -496,14 +498,22 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   private var maxTrackWriteNs=0L
   private var maxMusicQueueAgeNs=0L
   private var maxDecoderInputNs=0L
+  private var decodeCpuAtMaxNs=-1L
+  private var decodeCpuMaxNs=-1L
+  private var opusDecoderImplementation="none"
+
+  private fun threadCpuTimeOrUnknown():Long=try{
+   android.os.Debug.threadCpuTimeNanos()
+  }catch(_:RuntimeException){-1L}catch(_:LinkageError){-1L}
   private var speechConcealedFrames=0L
   private var speechFadedRecoveries=0L
   // Keep call PCM in its negotiated format. The on-device 12-profile replay
   // found clear speech for STREAM_MUSIC / MODE_NORMAL / swapped PCM at 32 kHz
   // mono. The prior software 32->48 kHz + mono->stereo conversion was not
   // covered by that audible result, so do not add it to the production path.
-  private val outputChannels=LegacyAudioPolicy.outputChannels(role,f.channels)
-  private val outputRate=LegacyAudioPolicy.outputRate(role,f.sampleRate)
+  private val formatRole=if(callProcessing)"call" else role
+  private val outputChannels=LegacyAudioPolicy.outputChannels(formatRole,f.channels)
+  private val outputRate=LegacyAudioPolicy.outputRate(formatRole,f.sampleRate)
   private val outputChannelConfig=if(outputChannels==1)android.media.AudioFormat.CHANNEL_OUT_MONO else android.media.AudioFormat.CHANNEL_OUT_STEREO
   private var trackBufferBytes=0
   private var navigationTrackReported=false
@@ -513,7 +523,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   private var trackRate=outputRate
   private var trackResetAtBytes=0L
   private var untrackedPhaseTone=false
-  private val callDownlinkGain=if(role=="call"){
+  private val callDownlinkGain=if(callProcessing){
    routing?.captureContext()?.let{CallVolumeOptions.read(it)}
    CallDownlinkGain(outputRate,outputChannels)
   }else null
@@ -605,7 +615,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
     volume(level)
     if(level==0f){mutedPackets++;musicClock?.reset();speechTiming?.clearDry();progress();return}
     if(callDownlinkGain!=null){
-     CallDuplexAB.callDownlinkFirstPcm(routing?.captureContext())
+     if(ownsCallMode)CallDuplexAB.callDownlinkFirstPcm(routing?.captureContext())
      callDownlinkGain.apply(bytes,CallVolumeOptions.current())
     }
     if(!playing){
@@ -706,9 +716,10 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   private fun musicDrySummary()=
    "confirmedDryEvents=$confirmedDryEvents maxConfirmedDryMs=${maxConfirmedDryNs/1_000_000}"
   private fun speechProgress(stage:String,queuedFrames:Long){
-   val timing=speechTiming?:return
+   val timing=speechTiming
+   if(timing==null&&!opusPlayback)return
    val queuedMs=if(queuedFrames>=0)queuedFrames*1000/outputRate else -1
-   log("audio_speech_playout eventType=audio_speech_playout stage=$stage role=$role codec=${f.codec} stream=$stream trackQueuedMs=$queuedMs queueDrops=${queue.drops()} rebufferCount=${timing.rebufferCount} confirmedDryEvents=${timing.shortDryEvents} maxConfirmedDryMs=${timing.maxShortDryMs} writeMaxUs=${maxTrackWriteNs/1000} decodeInputMaxUs=${maxDecoderInputNs/1000} ${rtpOrder?.summary().orEmpty()}")
+   log("audio_speech_playout eventType=audio_speech_playout stage=$stage role=$role kind=${f.audioType} codec=${f.codec} duplexSpeech=${f.duplexSpeech} stream=$stream trackQueuedMs=$queuedMs queueDrops=${queue.drops()} rebufferCount=${timing?.rebufferCount?:musicRebuffers} confirmedDryEvents=${timing?.shortDryEvents?:confirmedDryEvents} maxConfirmedDryMs=${timing?.maxShortDryMs?:maxConfirmedDryNs/1_000_000} writeMaxUs=${maxTrackWriteNs/1000} decodeInputMaxUs=${maxDecoderInputNs/1000} opusDecoder=$opusDecoderImplementation decodeCpuAtMaxUs=${if(decodeCpuAtMaxNs<0)-1 else decodeCpuAtMaxNs/1000} decodeCpuMaxUs=${if(decodeCpuMaxNs<0)-1 else decodeCpuMaxNs/1000} ${rtpOrder?.summary().orEmpty()}")
   }
   private fun progress(){
    val now=System.nanoTime()
@@ -726,6 +737,8 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    maxTrackWriteNs=0L
    maxMusicQueueAgeNs=0L
    maxDecoderInputNs=0L
+   decodeCpuAtMaxNs=-1L
+   decodeCpuMaxNs=-1L
    val queueDrops=queue.drops()
    val recoveryStats=if(protectedSpeech)" speechConcealedFrames=$speechConcealedFrames"+
        " speechFadedRecoveries=$speechFadedRecoveries ${rtpOrder?.summary().orEmpty()}" else ""
@@ -747,6 +760,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    log("audio_music_prefill stage=music_prefill queueSize=${queue.size()+1} targetMs=$targetMs bufferedMs=$bufferedMs waitedMs=${(System.nanoTime()-at)/1000000} success=${bufferedFrames>=targetFrames} codec=${f.codec} rebufferCount=$musicRebuffers")
   }
   private fun loop(){var decoder:MediaCodec?=null
+   var opusResource:WirelessOpus.Decoder?=null
    var inputBuffers:Array<ByteBuffer>?=null;var outputBuffers:Array<ByteBuffer>?=null;var inFlight=0
    var decoderActivityNs:Long?=null
    var decoderHadOutput=false
@@ -855,7 +869,12 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    try{
     require(f.channels in 1..2&&f.sampleRate in 8000..48000)
     runCatching{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)}
-    val opus=if(f.codec==AudioCodecKind.OPUS)WirelessOpus.Decoder(f.sampleRate,f.channels)else null
+    val opus=if(opusPlayback) {
+     WirelessOpus.Decoder(f.sampleRate,f.channels,true).also {
+      opusResource=it
+      opusDecoderImplementation=it.implementation
+     }
+    } else null
     var opusErrors=0
     val min=AudioTrack.getMinBufferSize(outputRate,outputChannelConfig,android.media.AudioFormat.ENCODING_PCM_16BIT);require(min>0)
     trackBufferBytes=maxOf(min*2,outputRate*outputChannels/5)
@@ -959,9 +978,8 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       val bufferedFrames=rtpOrder?.awaitPrefill(p,f.sampleRate*speechTiming.targetMs/1000,speechTiming.maxWaitMs)?:0
       if(stop.get())break
       if(queue.expired(p)){queue.drop();speechTiming.reset();pending=null;continue}
-      if(alertAudio||role=="call"){
-       val kind=if(alertAudio)"alert" else "telephony"
-       log("audio_speech_playout eventType=audio_speech_playout stage=prefill role=$role kind=$kind targetMs=${speechTiming.targetMs} bufferedMs=${bufferedFrames*1000L/f.sampleRate} rebufferCount=${speechTiming.rebufferCount}")
+      if(protectedSpeech){
+       log("audio_speech_playout eventType=audio_speech_playout stage=prefill role=$role kind=${f.audioType} duplexSpeech=${f.duplexSpeech} targetMs=${speechTiming.targetMs} bufferedMs=${bufferedFrames*1000L/f.sampleRate} rebufferCount=${speechTiming.rebufferCount}")
       }
      }
      val c=decoder
@@ -971,9 +989,17 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       val concealed=if(missingFrames>0&&hasConcealmentRunway()){
        opus.conceal(missingFrames)?.let{fillGap(it,missingFrames)}==true
       }else false
-      val decodeStartNs=if(speechTiming!=null)System.nanoTime()else 0L
+      val decodeStartNs=System.nanoTime()
+      val decodeCpuStartNs=threadCpuTimeOrUnknown()
       val pcm=opus.decode(p.bytes,MicrophonePacketizer.RTP_HEADER_LEN,p.bytes.size-MicrophonePacketizer.RTP_HEADER_LEN)
-      if(decodeStartNs!=0L)maxDecoderInputNs=maxOf(maxDecoderInputNs,System.nanoTime()-decodeStartNs)
+      val decodeWallNs=System.nanoTime()-decodeStartNs
+      val decodeCpuEndNs=threadCpuTimeOrUnknown()
+      val cpuNs=if(decodeCpuStartNs>=0L&&decodeCpuEndNs>=decodeCpuStartNs)decodeCpuEndNs-decodeCpuStartNs else -1L
+      decodeCpuMaxNs=maxOf(decodeCpuMaxNs,cpuNs)
+      if(decodeWallNs>maxDecoderInputNs){
+       maxDecoderInputNs=decodeWallNs
+       decodeCpuAtMaxNs=cpuNs
+      }
       pending=null
       if(pcm==null){
        packetLoss?.reset()
@@ -1020,7 +1046,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
      if(pending==null&&++packets==1)log("audio_first_packet_written_or_queued")
      drain()
     }
-    }catch(_:InterruptedException){}catch(e:Throwable){if(!stop.get())log("audio_failed="+e.javaClass.simpleName+" detail="+e.message+" written="+bytesWritten)}finally{if(role=="call")CallRouteSelfTest.finishPlaybackCapture();speechProgress("ended",if(stop.get())-1L else trackQueuedFrames());val callStats=callDownlinkGain?.let{" ${pcmEvidence.byteOrderCandidateSummary()} ${it.summary()}"}.orEmpty();val dryStats=if(realtimeMusic)" ${musicDrySummary()}"else "";log("audio_summary role=$role stream=$stream written=$bytesWritten mutedPackets=$mutedPackets dropped=${queue.drops()} headBeforeStop=$lastHead volume=$appliedVolume peak=${pcmEvidence.peak} nonzero=${pcmEvidence.nonzero}$callStats$dryStats");stop.set(true);queue.clear();runCatching{decoder?.stop()};runCatching{decoder?.release()};track?.let{echoReference.retire(it)};runCatching{track?.stop()};runCatching{track?.release()};track=null;if(ownsCallMode)routing?.endCallAudio()}
+    }catch(_:InterruptedException){}catch(e:Throwable){if(!stop.get())log("audio_failed="+e.javaClass.simpleName+" detail="+e.message+" written="+bytesWritten)}finally{runCatching{opusResource?.close()};if(role=="call")CallRouteSelfTest.finishPlaybackCapture();speechProgress("ended",if(stop.get())-1L else trackQueuedFrames());val callStats=callDownlinkGain?.let{" ${pcmEvidence.byteOrderCandidateSummary()} ${it.summary()}"}.orEmpty();val dryStats=if(realtimeMusic)" ${musicDrySummary()}"else "";log("audio_summary role=$role stream=$stream written=$bytesWritten mutedPackets=$mutedPackets dropped=${queue.drops()} headBeforeStop=$lastHead volume=$appliedVolume peak=${pcmEvidence.peak} nonzero=${pcmEvidence.nonzero}$callStats$dryStats");stop.set(true);queue.clear();runCatching{decoder?.stop()};runCatching{decoder?.release()};track?.let{echoReference.retire(it)};runCatching{track?.stop()};runCatching{track?.release()};track=null;if(ownsCallMode)routing?.endCallAudio()}
   }
   fun released()=!thread.isAlive
   override fun close(){
@@ -1045,7 +1071,8 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
   @Volatile private var opusEncoder:WirelessOpus.Encoder?=null
   @Volatile private var firstPcmReadyNs=Long.MIN_VALUE
   private val sendQueue=if(c.codec==AudioCodecKind.OPUS)MicrophoneFrameQueue(c.frameBytes)else null
-  private val telephonyFilter=if(c.audioType.equals("telephony",true))TelephonyMicFilter(c.sampleRate)else null
+  // Capture only exists for a negotiated microphone. Use the same DSP for every kind.
+  private val voiceFilter=TelephonyMicFilter(c.sampleRate)
   private val thread=MediaWorkers.start("api17-mic"){capture()}
   private fun releaseRecorder(){val r=recorder?:return;runCatching{r.stop()};r.release();check(r.state==AudioRecord.STATE_UNINITIALIZED){"Microphone release incomplete"};recorder=null;activeSource=0;requestedRecorderSource=null;readRecovery.recorderStopped()}
   private fun processCapturedPcm(buffer:ByteArray,diagnostic:CallMicCapture.Recorder?,
@@ -1053,7 +1080,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    val start=System.nanoTime()
    diagnostic?.before(buffer)
    if(alsaEcho!=null&&!CallDuplexAB.isProbeActive())alsaEcho.process(buffer,captureEndNs)
-   telephonyFilter?.process(buffer)
+   voiceFilter.process(buffer)
    diagnostic?.after(buffer)
    val done=System.nanoTime()
    if(firstPcmReadyNs==Long.MIN_VALUE)firstPcmReadyNs=done
@@ -1150,10 +1177,8 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
    var filled=0;var carry=0;var frac=0.0
    var windowPackets=0;var windowPeak=0;var windowAbs=0L;var windowSamples=0L;var windowStart=System.nanoTime()
    try{
-    if(telephonyFilter!=null) {
-     alsaEcho=runCatching{echoReference.open(c.sampleRate,buffer.size)}
-         .onFailure{log("microphone_alsa_echo_open_failed error=${it.javaClass.simpleName}")}.getOrNull()
-    }
+    alsaEcho=runCatching{echoReference.open(c.sampleRate,buffer.size)}
+        .onFailure{log("microphone_alsa_echo_open_failed kind=${c.audioType} error=${it.javaClass.simpleName}")}.getOrNull()
     while(!stop.get()){
      val current=active?:break
      if(previouslyOpenedEchoPath)alsaEcho?.reset()
@@ -1234,7 +1259,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
       val now=System.nanoTime()
       if(now-windowStart>=TimeUnit.SECONDS.toNanos(1)){
        val meanAbs=if(windowSamples==0L)0L else windowAbs/windowSamples
-       log("microphone_duplex_evidence kind=${c.audioType} path=${current.candidate.path} source=alsa windowPackets=$windowPackets windowPeak=$windowPeak windowMeanAbs=$meanAbs hwRate=${current.rate} hwChannels=${current.channels} dsp=${telephonyFilter?.diagnosticSummary()?:"off"}")
+       log("microphone_duplex_evidence kind=${c.audioType} path=${current.candidate.path} source=alsa windowPackets=$windowPackets windowPeak=$windowPeak windowMeanAbs=$meanAbs hwRate=${current.rate} hwChannels=${current.channels} dsp=${voiceFilter.diagnosticSummary()}")
        if(!signalReported&&windowPeak>=128&&meanAbs>=16L){
         signalReported=true
         AlsaCapturePathSelector.rememberSignal(context,inventory,current.candidate.path,current.rate,current.channels,windowPeak,meanAbs)
@@ -1274,7 +1299,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
      echoReference.release(alsaEcho)
      active?.let{AlsaProbe.captureClose(it.handle)}
      for(candidate in beforeCards.values)mixerSnapshot(candidate,"after")
-     if(echoSummary!=null)log("microphone_alsa_echo $echoSummary")
+     if(echoSummary!=null)log("microphone_alsa_echo kind=${c.audioType} $echoSummary")
      log("microphone_alsa_closed kind=${c.audioType} selected=${selected.candidate.path} capturedPackets=$captured")
     }
    return true
@@ -1293,7 +1318,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
     val legacyCodecBudget=HotspotEvidence.supported()
     val opus=if(c.codec==AudioCodecKind.OPUS)WirelessOpus.Encoder(c.bitrate?:48000,if(legacyCodecBudget)2 else 5,legacyCodecBudget)else null
     opusEncoder=opus
-    if(telephonyFilter!=null)log("microphone_dsp enabled=true kind=telephony location=pcm_before_packetizer routeChanged=false sourceChanged=false downlinkChanged=false ${telephonyFilter.diagnosticSummary()}")
+    log("microphone_dsp enabled=true kind=${c.audioType} location=pcm_before_packetizer ${voiceFilter.diagnosticSummary()}")
     val context=routing?.captureContext()
     val s=LegacySockets.udp(c.localAddress?:LegacySockets.anyAddress())
     socket=s
@@ -1446,7 +1471,7 @@ class LegacyMedia(surface:Surface?,private val width:Int,private val height:Int,
        MicrophoneReadRecoveryPolicy.Action.FATAL -> throw IOException("Microphone read failed after ${readRecovery.restartAttempts} restarts: $n")
       }
      if(!siriCapture.capture(supported,c.audioType)||CallDuplexAB.holdMicrophone(if(c.audioType.equals("telephony",true))CallDuplexAB.microphoneStage(context,activeSource,recorder?.recordingState?:0)else -1)){filled=0;continue}
-     if(filled==buffer.size){for(i in buffer.indices step 2){val sample=((buffer[i].toInt() and 255) or (buffer[i+1].toInt() shl 8)).toShort().toInt();val amp=kotlin.math.abs(sample);if(amp>windowPeak)windowPeak=amp;windowAbs+=amp;windowSamples++};processCapturedPcm(buffer,diagnostic);if(sendFrame(buffer)){captured++;windowPackets++};inputBytes+=buffer.size;filled=0;val now=System.nanoTime();if(now-windowStart>=TimeUnit.SECONDS.toNanos(1)){log("microphone_duplex_evidence kind=${c.audioType} sentPackets=$captured windowPackets=$windowPackets inputBytes=$inputBytes windowPeak=$windowPeak windowMeanAbs=${if(windowSamples==0L)0 else windowAbs/windowSamples} source=$activeSource liveStage=${CallRouteSelfTest.liveStage()} recorderState=${recorder?.recordingState} dsp=${telephonyFilter?.diagnosticSummary()?:"off"}");windowPackets=0;windowPeak=0;windowAbs=0;windowSamples=0;windowStart=now}}
+     if(filled==buffer.size){for(i in buffer.indices step 2){val sample=((buffer[i].toInt() and 255) or (buffer[i+1].toInt() shl 8)).toShort().toInt();val amp=kotlin.math.abs(sample);if(amp>windowPeak)windowPeak=amp;windowAbs+=amp;windowSamples++};processCapturedPcm(buffer,diagnostic);if(sendFrame(buffer)){captured++;windowPackets++};inputBytes+=buffer.size;filled=0;val now=System.nanoTime();if(now-windowStart>=TimeUnit.SECONDS.toNanos(1)){log("microphone_duplex_evidence kind=${c.audioType} sentPackets=$captured windowPackets=$windowPackets inputBytes=$inputBytes windowPeak=$windowPeak windowMeanAbs=${if(windowSamples==0L)0 else windowAbs/windowSamples} source=$activeSource liveStage=${CallRouteSelfTest.liveStage()} recorderState=${recorder?.recordingState} dsp=${voiceFilter.diagnosticSummary()}");windowPackets=0;windowPeak=0;windowAbs=0;windowSamples=0;windowStart=now}}
     }
    }catch(_:InterruptedException){}catch(e:Throwable){if(!stop.get())log("microphone_failed="+e.javaClass.simpleName+" detail="+e.message)}finally{
     stop.set(true)

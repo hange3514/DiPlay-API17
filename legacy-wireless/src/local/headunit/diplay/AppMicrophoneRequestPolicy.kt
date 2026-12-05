@@ -2,6 +2,10 @@ package local.headunit.diplay
 
 /** Distinguishes app voice capture from guidance that shares the default audio type. */
 object AppMicrophoneRequestPolicy {
+    /** A default stream is interactive only when input was actually negotiated. */
+    @JvmStatic fun isDuplexSpeechPlayback(audioType: String, microphoneConfigured: Boolean): Boolean =
+        microphoneConfigured && (audioType == "speechrecognition" || audioType == "default" || audioType == "compatibility")
+
     @JvmStatic fun wantsMicrophone(audioType: String, stream: Map<String, Any?>): Boolean = when (audioType) {
         "telephony", "speechrecognition" -> true
         "default", "compatibility" -> when (val input = stream["input"]) {

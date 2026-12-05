@@ -129,9 +129,19 @@ class AirPlaySession(
 ) : Closeable {
     internal val pairSetup = PairSetup(identity, pairings)
     internal val pairVerify = PairVerify(identity, pairings)
+    @Volatile private var controlBootstrapDeadlineNs: Long? = null
+
+    internal fun controlBootstrapRemainingMs(): Long {
+        val deadline = controlBootstrapDeadlineNs ?: return 0L
+        val remaining = deadline - System.nanoTime()
+        return if (remaining <= 0L) 0L else TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1L)
+    }
     internal var cipher: ControlCipher? = null
     internal var encBuf = ByteArray(0)
     internal var deviceBtMac = ""
+    // Only endpoint metadata received over the encrypted, Pair-Verified channel.
+    internal var verifiedSetupDeviceId: String? = null
+        private set
     @Volatile private var peerName = ""
     @Volatile private var peerWifiMac = ""
     @Volatile private var peerModel = ""
@@ -662,6 +672,7 @@ class AirPlaySession(
         val bootstrapDeadlineNs = if (controlBootstrapTimeoutMs > 0) {
             System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(controlBootstrapTimeoutMs.toLong())
         } else null
+        controlBootstrapDeadlineNs = bootstrapDeadlineNs
         try {
             com.shilapi.xcertplay.network.TcpLiveness.configure(socket) { debugLog(it) }
             val input = controlSocketIo { BufferedInputStream(socket.getInputStream()) }
@@ -669,9 +680,9 @@ class AirPlaySession(
             reportStartup(StartupStage.CONTROL_STREAMS_READY)
             while (!closed.get()) {
                 if (!recordNotified && bootstrapDeadlineNs != null) {
-                    val remainingNs = bootstrapDeadlineNs - System.nanoTime()
-                    if (remainingNs <= 0L) throw SocketTimeoutException("AirPlay negotiation did not reach RECORD")
-                    socket.soTimeout = TimeUnit.NANOSECONDS.toMillis(remainingNs).coerceAtLeast(1L).toInt()
+                    val remainingMs = controlBootstrapRemainingMs()
+                    if (remainingMs <= 0L) throw SocketTimeoutException("AirPlay negotiation did not reach RECORD")
+                    socket.soTimeout = remainingMs.toInt()
                 }
                 val count = controlSocketIo { input.read(buffer) }
                 if (count < 0) {
@@ -699,6 +710,9 @@ class AirPlaySession(
                 if (parsed.messages.isNotEmpty()) lastControlTrafficNs = System.nanoTime()
                 for (request in parsed.messages) {
                     if (closed.get()) return
+                    if (!recordNotified && bootstrapDeadlineNs != null && controlBootstrapRemainingMs() == 0L) {
+                        throw SocketTimeoutException("AirPlay negotiation did not reach RECORD")
+                    }
                     reportStartup(StartupStage.FIRST_REQUEST)
                     val cseq = request.headers["cseq"] ?: "-"
                     val path = request.path.lowercase()
@@ -718,7 +732,7 @@ class AirPlaySession(
                             "bodyHex=${request.body.toHex()}",
                     )
                     val response = try {
-                        handle(request)
+                        handle(request, activeCipher != null)
                     } catch (error: Exception) {
                         if (closed.get()) return
                         protocolFailure = "${request.method}: ${error.javaClass.simpleName}: ${error.message?.take(160)}"
@@ -766,6 +780,7 @@ class AirPlaySession(
                         controlSocketIo { output.flush() }
                         if (!closed.get()) {
                             recordNotified = true
+                            controlBootstrapDeadlineNs = null
                             if (bootstrapDeadlineNs != null) socket.soTimeout = 0
                             listener.onSessionActive(this)
                         }
@@ -798,7 +813,7 @@ class AirPlaySession(
         if (!closed.get() && !fullTeardown) transportIoFailure = true
     }
 
-    private fun handle(request: RtspMessage.Request): RtspMessage.Response {
+    private fun handle(request: RtspMessage.Request, encryptedRequest: Boolean): RtspMessage.Response {
         val path = request.path.lowercase()
         if (recoveryControllerId != null) {
             // A recovery socket must verify the existing link key, not replace it with a new pairing.
@@ -809,7 +824,7 @@ class AirPlaySession(
             if (controllerId != recoveryControllerId && !preflight) return RtspMessage.Response(status = 403)
         }
         when (request.method) {
-            "SETUP" -> return handleSetup(request)
+            "SETUP" -> return handleSetup(request, encryptedRequest)
             "RECORD" -> {
                 if (!listener.claimProjection(this, ProjectionRequest.RECORD)) return RtspMessage.Response(status = 503)
                 reportStartup(StartupStage.RECORD_RECEIVED)
@@ -920,7 +935,7 @@ class AirPlaySession(
         }
     }
 
-    private fun handleSetup(request: RtspMessage.Request): RtspMessage.Response {
+    private fun handleSetup(request: RtspMessage.Request, encryptedRequest: Boolean): RtspMessage.Response {
         val dict = try {
             asMap(BplistCodec.decode(request.body))
         } catch (error: Exception) {
@@ -959,6 +974,7 @@ class AirPlaySession(
 
         val peerTimingPort = long(dict["timingPort"])?.toInt() ?: 0
         if (peerTimingPort !in 0..65535) return RtspMessage.Response(status = 400)
+        verifiedSetupDeviceId = deviceId.takeIf { encryptedRequest && controllerKeyId != null }
         if (!listener.claimProjection(this, ProjectionRequest.ENDPOINT_SETUP)) return RtspMessage.Response(status = 503)
         val response = synchronized(endpointLock) {
             check(!closed.get()) { "AirPlay session is closing" }

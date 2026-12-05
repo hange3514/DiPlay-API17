@@ -275,6 +275,9 @@ class CarPlayMediaEngine(
         val latencyMs = (stream["audioLatencyMs"] as? Number)?.toInt() ?: 0
         val meta = AudioMeta(type, rtpClockRate, connectionId, latencyMs)
         val microphone = microphoneConfig(session, stream, format, formatBits, rtpClockRate)
+        val duplexSpeech = (format.codec == AudioCodecKind.OPUS || format.codec == AudioCodecKind.LPCM) &&
+            AppMicrophoneRequestPolicy.isDuplexSpeechPlayback(audioType, microphone?.channels == 1)
+        val playbackFormat = if (duplexSpeech) format.copy(duplexSpeech = true) else format
         if (type == STREAM_TYPE_MAIN_AUDIO && audioType != "media") {
             val input = stream["input"]?.toString() ?: "none"
             val micPort = ((stream["dataPort"] as? Number)?.toInt() ?: 0) in 1..65535
@@ -310,18 +313,18 @@ class CarPlayMediaEngine(
         }
 
         val capture = audioCaptureDirectory?.let { AudioPacketCapture(it, type) }
-        val audioRole = local.headunit.diplay.LegacyAudioPolicy.role(type, format.audioType)
+        val audioRole = local.headunit.diplay.LegacyAudioPolicy.role(type, format.audioType, duplexSpeech)
         val audio = AudioStream(
-            key, type, { session.logDebug("$it role=$audioRole kind=$audioType codec=${format.codec}") },
+            key, type, { session.logDebug("$it role=$audioRole kind=$audioType duplexSpeech=$duplexSpeech codec=${format.codec}") },
             session.localAddress ?: local.headunit.diplay.LegacySockets.anyAddress(),
         )
         lateinit var delivery: AudioDeliveryGate
         delivery = AudioDeliveryGate(
             alive = { !session.isClosed && audioDeliveries[streamKey] === delivery },
-            start = { firstSample -> meta.firstSample = firstSample; meta.originNs = System.nanoTime(); sink.onAudioStarted(streamId, format, firstSample); microphoneGate?.onDownlink() },
+            start = { firstSample -> meta.firstSample = firstSample; meta.originNs = System.nanoTime(); sink.onAudioStarted(streamId, playbackFormat, firstSample); microphoneGate?.onDownlink() },
             packet = { rtp, sample ->
                 session.primaryAudioReceived()
-                sink.onAudioRtp(streamId, format, rtp, sample)
+                sink.onAudioRtp(streamId, playbackFormat, rtp, sample)
             },
             stop = { try { sink.onAudioStopped(streamId) } finally { microphoneGate?.close() } },
         )

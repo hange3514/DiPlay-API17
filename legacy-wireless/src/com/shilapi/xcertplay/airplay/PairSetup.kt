@@ -1,5 +1,7 @@
 package com.shilapi.xcertplay.airplay
 
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+
 /**
  * CarPlay pair-setup responder (accessory/server side).
  *
@@ -69,7 +71,9 @@ class PairSetup(
         val controllerId = sub[TYPE_IDENTIFIER]
         val controllerLtpk = sub[TYPE_PUBLIC_KEY]
         val controllerSignature = sub[TYPE_SIGNATURE]
-        if (controllerId == null || controllerLtpk == null || controllerSignature == null) return err(6)
+        if (controllerId == null || controllerLtpk?.size != Ed25519PublicKeyParameters.KEY_SIZE ||
+            controllerSignature == null
+        ) return err(6)
 
         val controllerSignKey = AirPlayCrypto.hkdfSha512(
             key,

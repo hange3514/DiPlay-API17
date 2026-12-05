@@ -41,6 +41,9 @@ class UsbBtBluetoothAdapter(
     class ConnectionFailure(val stage: String, val status: Int, message: String, cause: Throwable? = null) :
         IOException(message, cause)
 
+    /** The remembered probe was interrupted after its ACL and any pending page had ended. */
+    class RememberedProbeInterrupted(cause: InterruptedException) : IOException(cause.message, cause)
+
     private class Inquiry {
         val complete = CountDownLatch(1)
         val peers = LinkedHashMap<String, HciProtocol.InquiryPeer>()
@@ -52,11 +55,86 @@ class UsbBtBluetoothAdapter(
         @Volatile var name: String? = null
     }
 
-    private class AclAttempt(val address: String) {
+    internal class AclAttempt(val address: String) {
         val complete = CountDownLatch(1)
+        private val incoming = Object()
+        private var incomingPending = false
+        private var outgoingCancellationPending = false
+        private var deferredOutgoingStatus: Int? = null
+        private var retiring = false
         @Volatile var handle = -1
+            private set
         @Volatile var status = -1
-        @Volatile var retiring = false
+            private set
+
+        fun beginIncomingAcceptance(peer: String): Boolean = synchronized(incoming) {
+            if (peer != address || retiring || incomingPending || status >= 0) return@synchronized false
+            incomingPending = true
+            true
+        }
+
+        fun incomingAcceptanceRejected() = synchronized(incoming) {
+            incomingPending = false
+            val outgoingStatus = deferredOutgoingStatus
+            if (outgoingStatus != null) recordCompletion(outgoingStatus, 0) else incoming.notifyAll()
+        }
+
+        fun awaitingIncomingTerminal(): Boolean = synchronized(incoming) { incomingPending && status < 0 }
+
+        fun beginOutgoingCancellation(): Boolean = synchronized(incoming) {
+            if (status >= 0 || deferredOutgoingStatus != null) return@synchronized false
+            outgoingCancellationPending = true
+            true
+        }
+
+        fun awaitingOutgoingCancellationTerminal(): Boolean = synchronized(incoming) { outgoingCancellationPending }
+
+        fun connectionComplete(status: Int, handle: Int) = synchronized(incoming) {
+            // Page Timeout is emitted by Create Connection, and 0x02 follows a confirmed local Cancel.
+            // Neither resolves a separate incoming Accept from the same address.
+            val outgoingOnly = status == 0x04 || (outgoingCancellationPending && status == 0x02)
+            outgoingCancellationPending = false
+            if (outgoingOnly && incomingPending) {
+                deferredOutgoingStatus = status
+                return@synchronized
+            }
+            recordCompletion(status, handle)
+        }
+
+        private fun recordCompletion(status: Int, handle: Int) {
+            deferredOutgoingStatus = null
+            this.handle = handle
+            this.status = status
+            incomingPending = false
+            complete.countDown()
+            incoming.notifyAll()
+        }
+
+        fun awaitCollision(quickMillis: Long, budgetMillis: Long): Boolean {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis)
+            if (complete.await(minOf(quickMillis, budgetMillis), TimeUnit.MILLISECONDS)) return status >= 0
+            return synchronized(incoming) {
+                while (status < 0 && incomingPending) {
+                    val remaining = deadline - System.nanoTime()
+                    if (remaining <= 0) break
+                    TimeUnit.NANOSECONDS.timedWait(incoming, remaining)
+                }
+                if (status >= 0) return@synchronized true
+                retiring = true
+                false
+            }
+        }
+
+        fun retire() = synchronized(incoming) { retiring = true }
+
+        fun adapterClosed() = synchronized(incoming) {
+            retiring = true
+            incomingPending = false
+            outgoingCancellationPending = false
+            deferredOutgoingStatus = null
+            complete.countDown()
+            incoming.notifyAll()
+        }
     }
 
     private class Link(val address: String, val handle: Int, val l2cap: L2capLayer) {
@@ -212,6 +290,11 @@ class UsbBtBluetoothAdapter(
         bondedOnlyPeer = peer
         try {
             openRfcommStream(peer)
+        } catch (interrupted: InterruptedException) {
+            if (closed.get() || preferredCleanupFailed || aclAttempt != null || retiringPreferred != null ||
+                links.isNotEmpty()
+            ) throw interrupted
+            throw RememberedProbeInterrupted(interrupted)
         } finally {
             bondedOnlyPeer = null
         }
@@ -352,7 +435,7 @@ class UsbBtBluetoothAdapter(
                     // When the phone pages us concurrently, the controller can reject the
                     // outbound command while accepting that same peer's incoming ACL.
                     if (result.status != HciProtocol.STATUS_COMMAND_DISALLOWED ||
-                        !attempt.complete.await(350, TimeUnit.MILLISECONDS)
+                        !attempt.awaitCollision(350L, 10_000L)
                     ) throw ConnectionFailure("outbound_acl_failed", result.status, result.reason)
                 }
                 is UsbBtHci.HciResult.Ok -> Unit
@@ -364,21 +447,21 @@ class UsbBtBluetoothAdapter(
             if (attempt.status != 0) {
                 throw ConnectionFailure("outbound_acl_failed", attempt.status, "Bluetooth ACL connection failed")
             }
-            val link = links[attempt.handle] ?: throw IOException("Bluetooth ACL closed while connecting")
+            val link = links[attempt.handle] ?: run {
+                checkOpen()
+                throw ConnectionFailure("outbound_acl_closed_before_ready", -1, "Bluetooth ACL closed while connecting")
+            }
             usableLink = true
             return link
         } finally {
-            attempt.retiring = true
-            var cancellationFailed = false
+            attempt.retire()
             try {
-                if (!closed.get() && !usableLink && pageMayBePending && attempt.status < 0) {
+                if (!closed.get() && !usableLink && pageMayBePending && attempt.beginOutgoingCancellation()) {
                     finishBluetoothCleanup {
-                        // Keep the attempt registered so a racing successful page can be retired.
-                        val cancelled = transport.sendCommand(HciProtocol.opcode(1, 0x08), rawAddress, timeoutMs = 750)
-                        cancellationFailed = cancelled is UsbBtHci.HciResult.Failed
-                        if (cancellationFailed && attempt.status < 0) {
-                            attempt.complete.await(250, TimeUnit.MILLISECONDS)
-                        }
+                        // Cancel Command Complete is distinct from the original page's Connection Complete.
+                        // Keep the attempt registered for that event or a racing ACL that must be retired.
+                        transport.sendCommand(HciProtocol.opcode(1, 0x08), rawAddress, timeoutMs = 750)
+                        if (attempt.status < 0) attempt.complete.await(250, TimeUnit.MILLISECONDS)
                     }
                 }
             } finally {
@@ -388,7 +471,9 @@ class UsbBtBluetoothAdapter(
                 }
                 if (!closed.get() && !usableLink) {
                     if (unused != null) finishOutbound(transport, unused, remembered)
-                    if (remembered && cancellationFailed && attempt.status < 0) preferredCleanupFailed = true
+                    if ((remembered && attempt.awaitingOutgoingCancellationTerminal()) ||
+                        attempt.awaitingIncomingTerminal()
+                    ) preferredCleanupFailed = true
                     if (preferredCleanupFailed) {
                         throw ConnectionFailure("outbound_acl_cleanup_failed", -1, "Previous Bluetooth ACL release was not confirmed")
                     }
@@ -478,8 +563,12 @@ class UsbBtBluetoothAdapter(
                 val request = HciProtocol.parseConnectionRequest(event) ?: return
                 if (request.linkType != 1) return
                 val address = request.bdAddr.uppercase(Locale.US)
-                val pending = aclAttempt
-                val accept = if (outboundOnly) pending?.address == address && !pending.retiring else phoneConnectionsAllowed
+                val pending = if (outboundOnly) synchronized(linkReady) {
+                    val attempt = aclAttempt
+                    if (attempt?.address == address && attempt.awaitingIncomingTerminal()) return
+                    attempt?.takeIf { it.beginIncomingAcceptance(address) }
+                } else null
+                val accept = if (outboundOnly) pending != null else phoneConnectionsAllowed
                 if (accept) {
                     val result = transport.sendCommand(
                         HciProtocol.OP_ACCEPT_CONNECTION_REQUEST, HciProtocol.encodeAcceptConnection(request.rawAddr),
@@ -487,12 +576,15 @@ class UsbBtBluetoothAdapter(
                     if (!outboundOnly && deferredPhoneConnections && result is UsbBtHci.HciResult.Ok) {
                         acceptedIncoming.add(address)
                     }
+                    if (result is UsbBtHci.HciResult.Failed && result.status >= 0) {
+                        pending?.incomingAcceptanceRejected()
+                    }
                 } else {
                     transport.sendCommand(HciProtocol.OP_REJECT_CONNECTION_REQUEST, request.rawAddr + 0x0F.toByte())
                 }
             }
             HciProtocol.EVT_CONNECTION_COMPLETE -> {
-                val connected = HciProtocol.parseConnectionComplete(event) ?: return
+                val connected = parseAclConnectionComplete(event) ?: return
                 val address = connected.bdAddr?.uppercase(Locale.US) ?: return
                 val inbound = !outboundOnly && phoneConnectionsAllowed &&
                     (!deferredPhoneConnections || acceptedIncoming.remove(address))
@@ -513,11 +605,7 @@ class UsbBtBluetoothAdapter(
                             if (inbound && pending == null && !link.encrypted) incomingLink = link
                         }
                     }
-                    pending?.let {
-                        it.status = connected.status
-                        it.handle = connected.handle
-                        it.complete.countDown()
-                    }
+                    pending?.connectionComplete(connected.status, connected.handle)
                 }
                 if (orphaned) {
                     transport.sendCommand(HciProtocol.OP_DISCONNECT, HciProtocol.encodeDisconnect(connected.handle), timeoutMs = 750)
@@ -737,7 +825,7 @@ class UsbBtBluetoothAdapter(
         val transport = synchronized(lifecycle) { hci.also { hci = null } }
         currentInquiry?.complete?.countDown()
         nameRequest?.complete?.countDown()
-        aclAttempt?.complete?.countDown()
+        aclAttempt?.adapterClosed()
         retiringPreferred?.disconnected?.countDown()
         pairing?.stop()
         eventPump?.interrupt()
@@ -753,6 +841,9 @@ class UsbBtBluetoothAdapter(
     }
 
     companion object {
+        internal fun parseAclConnectionComplete(event: HciProtocol.HciEvent): HciProtocol.ConnectionComplete? =
+            HciProtocol.parseConnectionComplete(event)?.takeIf { event.params[9] == 1.toByte() }
+
         private const val TAG = "UsbBtBluetoothAdapter"
     }
 }

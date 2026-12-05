@@ -8,6 +8,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HybridReportPayloadTest {
+    @Test fun keepsTheAirPlayIdentityDecisionInThePriorityReportPass() {
+        val priority = CompatibilityTools::class.java.getDeclaredMethod("isHighValueDiagnostic", String::class.java)
+        priority.isAccessible = true
+        assertEquals(true, priority.invoke(null, "HYBRID_AIRPLAY_GATE"))
+
+        val summary = "selectedTransport=match iap2Transport=unavailable otherTransportKeyMatch=true"
+        val detail = JSONObject().put("stage", "endpoint_setup").put("decision", "other_phone")
+            .put("resultCode", 503).put("diagnosticSummary", summary)
+        val row = DiagnosticLog.Entry(JSONObject().put("id", "gate-test").put("time", 1000L)
+            .put("event", "HYBRID_AIRPLAY_GATE " + detail))
+        val filter = CompatibilityTools::class.java.getDeclaredMethod(
+            "filteredEvent", DiagnosticLog.Entry::class.java, java.lang.Long.TYPE,
+        )
+        filter.isAccessible = true
+        val data = (filter.invoke(null, row, 1000L) as JSONObject).getJSONObject("data")
+        assertEquals("other_phone", data.getString("decision"))
+        assertEquals(503, data.getInt("resultCode"))
+        assertEquals(summary, data.getString("diagnosticSummary"))
+    }
+
     @Test fun offsetsSaturateAcrossClockChangesAndOverflow() {
         assertEquals(0L, HybridReportPayload.boundedOffset(1000, 1001))
         assertEquals(31L, HybridReportPayload.boundedOffset(1000, 969))

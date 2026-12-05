@@ -1,2 +1,3 @@
-DiPlay API17 wireless 0.1.135
-Source for the APK attached to the GitHub Release with this tag.
+DiPlay API17 wireless 0.1.148
+Source for the unchanged APK attached to GitHub Release wireless-v0.1.148.
+Android package version name: 0.1.148-phone-enrollment-test. Version code: 149.

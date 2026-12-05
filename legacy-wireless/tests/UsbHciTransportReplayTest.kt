@@ -3,12 +3,16 @@ package com.shilapi.xcertplay.usbbt
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class UsbHciTransportReplayTest {
     private fun controllerFrame(size: Int) = HciProtocol.encodeAcl(0x20, ByteArray(size - 4) { it.toByte() })
@@ -67,6 +71,102 @@ class UsbHciTransportReplayTest {
             assertEquals(handle, change.handle)
             assertTrue(change.enabled)
         }
+    }
+
+    @Test
+    fun samePeerInboundCollisionWaitsForItsSeparateConnectionComplete() {
+        val terminal = requireNotNull(UsbBtBluetoothAdapter.parseAclConnectionComplete(HciProtocol.HciEvent(
+            HciProtocol.EVT_CONNECTION_COMPLETE, byteArrayOf(0, 0x34, 2, 6, 5, 4, 3, 2, 1, 1, 0),
+        )))
+        val address = requireNotNull(terminal.bdAddr)
+        val attempt = UsbBtBluetoothAdapter.AclAttempt(address)
+        assertFalse(attempt.beginIncomingAcceptance("10:20:30:40:50:60"))
+        assertTrue(attempt.beginIncomingAcceptance(address))
+        assertFalse(attempt.beginIncomingAcceptance(address))
+        val outcome = FutureTask { attempt.awaitCollision(0L, 2_000L) }
+        Thread(outcome, "replay-same-peer-acl").apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            assertThrows(TimeoutException::class.java) { outcome.get(30L, TimeUnit.MILLISECONDS) }
+            assertTrue(attempt.awaitingIncomingTerminal())
+            attempt.connectionComplete(terminal.status, terminal.handle)
+            assertTrue(outcome.get(1_000L, TimeUnit.MILLISECONDS))
+            assertFalse(attempt.awaitingIncomingTerminal())
+            assertEquals(0x234, attempt.handle)
+        } finally {
+            attempt.adapterClosed()
+        }
+    }
+
+    @Test
+    fun collisionRetirementKeepsUnresolvedAcceptanceAndStopsLateRequests() {
+        val address = "01:02:03:04:05:06"
+        val unobserved = UsbBtBluetoothAdapter.AclAttempt(address)
+        assertFalse(unobserved.awaitCollision(0L, 1_000L))
+        assertFalse(unobserved.beginIncomingAcceptance(address))
+        assertFalse(unobserved.awaitingIncomingTerminal())
+
+        val confirmedRejection = UsbBtBluetoothAdapter.AclAttempt(address)
+        assertTrue(confirmedRejection.beginIncomingAcceptance(address))
+        confirmedRejection.incomingAcceptanceRejected()
+        assertFalse(confirmedRejection.awaitCollision(0L, 1_000L))
+        assertFalse(confirmedRejection.awaitingIncomingTerminal())
+
+        val unresolved = UsbBtBluetoothAdapter.AclAttempt(address)
+        assertTrue(unresolved.beginIncomingAcceptance(address))
+        assertFalse(unresolved.awaitCollision(0L, 0L))
+        assertTrue(unresolved.awaitingIncomingTerminal())
+        assertFalse(unresolved.beginIncomingAcceptance(address))
+        unresolved.connectionComplete(0x0f, 0)
+        assertFalse(unresolved.awaitingIncomingTerminal())
+    }
+
+    @Test
+    fun cancelledOutgoingPageDoesNotCompleteSamePeerInboundAcceptance() {
+        val address = "01:02:03:04:05:06"
+        for (outgoingTerminalStatus in listOf(0x02, 0x04)) {
+            val attempt = UsbBtBluetoothAdapter.AclAttempt(address)
+            assertTrue(attempt.beginIncomingAcceptance(address))
+            attempt.retire()
+            assertTrue(attempt.beginOutgoingCancellation())
+
+            attempt.connectionComplete(outgoingTerminalStatus, 0)
+
+            assertFalse(attempt.awaitingOutgoingCancellationTerminal())
+            assertTrue(attempt.awaitingIncomingTerminal())
+            assertEquals(1L, attempt.complete.count)
+            attempt.connectionComplete(0, 0x234)
+            assertFalse(attempt.awaitingIncomingTerminal())
+            assertEquals(0L, attempt.complete.count)
+        }
+    }
+
+    @Test
+    fun unpromptedPageTimeoutStillLeavesTheSamePeerIncomingAcceptOutstanding() {
+        val address = "01:02:03:04:05:06"
+        val attempt = UsbBtBluetoothAdapter.AclAttempt(address)
+        assertTrue(attempt.beginIncomingAcceptance(address))
+
+        attempt.connectionComplete(0x04, 0)
+
+        assertTrue(attempt.awaitingIncomingTerminal())
+        assertEquals(1L, attempt.complete.count)
+        assertFalse(attempt.beginOutgoingCancellation())
+        attempt.incomingAcceptanceRejected()
+        assertFalse(attempt.awaitingIncomingTerminal())
+        assertEquals(0x04, attempt.status)
+        assertEquals(0L, attempt.complete.count)
+    }
+
+    @Test
+    fun scoConnectionCompleteIsNotAnAclTerminal() {
+        val sco = HciProtocol.HciEvent(
+            HciProtocol.EVT_CONNECTION_COMPLETE, byteArrayOf(0, 0x34, 2, 6, 5, 4, 3, 2, 1, 0, 0),
+        )
+        assertNotNull(HciProtocol.parseConnectionComplete(sco))
+        assertNull(UsbBtBluetoothAdapter.parseAclConnectionComplete(sco))
     }
 
     @Test

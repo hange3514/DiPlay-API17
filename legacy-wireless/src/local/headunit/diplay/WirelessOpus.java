@@ -19,16 +19,22 @@ public final class WirelessOpus {
     private WirelessOpus() {}
 
     /** One instance per audio stream. Produces PCM16 little-endian for AudioTrack. */
-    public static final class Decoder {
+    public static final class Decoder implements java.io.Closeable {
         private final OpusDecoder decoder;
+        private final NativeUplinkOpus.Decoder nativeDecoder;
         private final int channels;
         private final int minimumPlcSamples;
         private final int maximumSamplesPerChannel;
         private final short[] samples;
         private byte[] pcm = new byte[0];
         private boolean usable = true;
+        private boolean closed;
 
         public Decoder(int sampleRate, int channels) {
+            this(sampleRate, channels, false);
+        }
+
+        public Decoder(int sampleRate, int channels, boolean preferNative) {
             if ((sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000
                     && sampleRate != 24000 && sampleRate != 48000) || (channels != 1 && channels != 2)) {
                 throw new IllegalArgumentException("Unsupported Opus decode format");
@@ -36,19 +42,40 @@ public final class WirelessOpus {
             this.channels = channels;
             minimumPlcSamples = sampleRate / 400; // Opus concealment uses 2.5ms units.
             maximumSamplesPerChannel = sampleRate * MAX_DECODE_DURATION_MS / 1000;
-            samples = new short[maximumSamplesPerChannel * channels];
+            nativeDecoder = preferNative ? NativeUplinkOpus.openDecoder(sampleRate, channels,
+                    maximumSamplesPerChannel) : null;
+            if (nativeDecoder != null) {
+                decoder = null;
+                samples = null;
+                return;
+            }
             try {
                 decoder = new OpusDecoder(sampleRate, channels);
+                samples = new short[maximumSamplesPerChannel * channels];
             } catch (OpusException error) {
                 throw new IllegalStateException("Could not initialize software Opus decoder", error);
             }
         }
 
+        public String getImplementation() {
+            return nativeDecoder == null ? "java_concentus" : "native_opus";
+        }
+
         /** Returns PCM valid until the next decode on this worker, or null on failure. */
-        public byte[] decode(byte[] packet, int offset, int length) {
-            if (!usable || packet == null || offset < 0 || length <= 0 || length > MAX_DATAGRAM_BYTES
+        public synchronized byte[] decode(byte[] packet, int offset, int length) {
+            if (closed || !usable || packet == null || offset < 0 || length <= 0 || length > MAX_DATAGRAM_BYTES
                     || offset > packet.length || length > packet.length - offset) {
                 return null;
+            }
+            if (nativeDecoder != null) {
+                try {
+                    byte[] output = nativeDecoder.decode(packet, offset, length, 0);
+                    if (output == null) reset();
+                    return output;
+                } catch (LinkageError | RuntimeException unavailable) {
+                    usable = false;
+                    return null;
+                }
             }
             final int decoded;
             try {
@@ -62,9 +89,17 @@ public final class WirelessOpus {
         }
 
         /** Best-effort PCM for a verified, short packet gap on the same Opus stream. */
-        public byte[] conceal(int missingSamples) {
-            if (!usable || missingSamples <= 0 || missingSamples > minimumPlcSamples * 12
+        public synchronized byte[] conceal(int missingSamples) {
+            if (closed || !usable || missingSamples <= 0 || missingSamples > minimumPlcSamples * 12
                     || missingSamples % minimumPlcSamples != 0) return null;
+            if (nativeDecoder != null) {
+                try {
+                    return nativeDecoder.decode(null, 0, 0, missingSamples);
+                } catch (LinkageError | RuntimeException unavailable) {
+                    usable = false;
+                    return null;
+                }
+            }
             try {
                 int decoded = decoder.decode(null, 0, 0, samples, 0, missingSamples, false);
                 return decoded == missingSamples ? outputPcm(decoded) : null;
@@ -84,13 +119,24 @@ public final class WirelessOpus {
             return pcm;
         }
 
-        public void reset() {
+        public synchronized void reset() {
+            if (closed) return;
             try {
-                decoder.resetState();
-                usable = true;
-            } catch (RuntimeException | AssertionError resetFailed) {
+                if (nativeDecoder != null) {
+                    usable = nativeDecoder.reset();
+                } else {
+                    decoder.resetState();
+                    usable = true;
+                }
+            } catch (LinkageError | RuntimeException | AssertionError resetFailed) {
                 usable = false;
             }
+        }
+
+        @Override public synchronized void close() {
+            if (closed) return;
+            closed = true;
+            if (nativeDecoder != null) nativeDecoder.close();
         }
     }
 

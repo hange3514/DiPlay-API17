@@ -90,6 +90,11 @@ final class CompatibilityTools {
     private static final Set<String> ENUM_FIELDS = set("stage", "phase", "outcome", "status", "reason", "strategy", "eventType", "keyDecision", "keyPath", "usbTransition", "usbVersion", "diagnosticCode", "result", "errorType", "origin", "causeType", "decision", "backend", "networkBackend", "family", "service", "connection", "localAddress", "gatewayAddress", "networkMask", "addressFamily", "interfaceName", "transportMode", "wiredState", "wirelessState", "themeAssetsState", "terminal", "credentialSource", "security", "frequencySource", "bluetoothIdentitySource", "activeIap2Transport", "controllerState", "firmware", "receiverStage", "receiverErrorType", "androidBluetoothStackStatus", "usbBtStatus", "hciResetResult", "hciVersionResult", "hciAddressResult", "hciInquiryResult", "chipsetHint");
     private static final Set<String> ALSA_PATH_FIELDS = set("devicePath", "selectedPath", "retainedPath", "fromPath", "toPath", "rememberedPath");
     private static final Set<String> ALSA_SUMMARY_FIELDS = set("candidateSummary", "attemptSummary", "alsaCardsSummary", "alsaPcmSummary", "mixerSnapshot", "usbInterfaceSummary", "usbDevicesSummary", "diagnosticSummary");
+    private static final String[] ALSA_ECHO_COUNTERS = {
+        "echoFrames", "echoNoReference", "echoBypassed", "echoResets", "echoBusyFrames", "echoBusyAdvanced",
+        "echoRefWrites", "echoRefNavigation", "echoRefInvalid", "echoRefRenderBusy", "echoRefCaptureBusy", "echoRefRetiredWrites"
+    };
+    private static final Pattern ALSA_ECHO_COUNT = Pattern.compile("[0-9]{1,9}");
     private static final Set<String> ALSA_TOKEN_FIELDS = set("profileKey", "source", "audioType", "result", "fallbackTarget", "stage", "phase");
     private static final Pattern DIAGNOSTIC_TOKEN = Pattern.compile("([A-Za-z][A-Za-z0-9_]*)=([^\\s;]+)");
     private static final Pattern MUSIC_SUMMARY_NUMBER = Pattern.compile("-?[0-9]{1,16}");
@@ -1221,7 +1226,8 @@ final class CompatibilityTools {
             "USBMUX_WRITE_TIMING".equals(type) || "NCM_WRITE_TIMING".equals(type) ||
             "START_SESSION_QUEUE".equals(type) || "CONNECTION_PREWARM".equals(type) ||
             "USB_PRESENCE".equals(type) || "USB_BT_SCAN".equals(type) || "USB_BT_CONNECT_SCAN".equals(type) || "USB_BT_PERMISSION".equals(type) || "USB_BT_PROBE".equals(type) || "USB_BT_STACK".equals(type) || "USB_BT_STACK_READY".equals(type) || "USB_BT_HCI".equals(type) || "FAILED".equals(type) || "DISCONNECTED".equals(type) || "VIDEO_READY".equals(type) ||
-            "CONNECTION_FAILURE".equals(type) || "HYBRID_PROJECTION_STATE".equals(type) || "HYBRID_AIRPLAY_ACCEPT".equals(type) || "PROJECTION_STARTUP_STEP".equals(type) ||
+            "CONNECTION_FAILURE".equals(type) || "HYBRID_PROJECTION_STATE".equals(type) ||
+            "HYBRID_AIRPLAY_ACCEPT".equals(type) || "HYBRID_AIRPLAY_GATE".equals(type) || "PROJECTION_STARTUP_STEP".equals(type) ||
             "HYBRID_WIFI_PEER".equals(type) || "HYBRID_WIFI_ENDPOINT".equals(type) || "HYBRID_WIFI_LISTENER".equals(type) || "HYBRID_PATH_PROBE".equals(type) || "HYBRID_WIFI_CREDENTIAL".equals(type) || "HYBRID_START_SESSION_SENT".equals(type) || "HYBRID_CARPLAY_AVAILABILITY".equals(type) ||
             "HYBRID_WIRELESS_UPDATE".equals(type) || "HYBRID_CONTROL_END".equals(type) || "HYBRID_WIFI".equals(type) || "WIFI_WAIT".equals(type) || "HYBRID_USB_DETACHED".equals(type) || "HYBRID_WIFI_SESSION_END".equals(type) ||
             "HYBRID_MDNS".equals(type) || "HYBRID_MDNS_STATE".equals(type) || "HYBRID_IAP_TUNNEL".equals(type) ||
@@ -1279,6 +1285,7 @@ final class CompatibilityTools {
         java.util.regex.Matcher matcher = DIAGNOSTIC_TOKEN.matcher(text);
         boolean micTiming = ("MEDIA".equals(type) || "MICROPHONE_UPLINK".equals(type)) && text.startsWith("microphone_send_timing ");
         boolean micLevels = "MICROPHONE_INPUT_LEVELS".equals(type) && text.startsWith("microphone_input_levels ");
+        boolean speechPlayout = "AUDIO_SPEECH_PLAYOUT".equals(type);
         boolean mediaDetail = "AIRPLAY".equals(type) || "MEDIA".equals(type) || micTiming || micLevels || isSpeechDiagnostic(type);
         StringBuilder summary = new StringBuilder();
         int summaryLimit = micTiming ? 720 : 600;
@@ -1303,10 +1310,17 @@ final class CompatibilityTools {
             boolean micNumber = micTiming && MICROPHONE_TIMING_FIELDS.contains(key) && MUSIC_SUMMARY_NUMBER.matcher(value).matches();
             boolean micEncoder = micTiming && "micEncoder".equals(key) &&
                 ("native_opus".equals(value) || "java_concentus".equals(value));
+            boolean speechDecoder = speechPlayout && "opusDecoder".equals(key) &&
+                ("native_opus".equals(value) || "java_concentus".equals(value));
+            boolean duplexSpeech = isSpeechDiagnostic(type) && "duplexSpeech".equals(key) &&
+                ("true".equals(value) || "false".equals(value));
+            boolean speechDecodeCpu = speechPlayout && ("decodeCpuAtMaxUs".equals(key) || "decodeCpuMaxUs".equals(key)) &&
+                MUSIC_SUMMARY_NUMBER.matcher(value).matches();
             boolean micLevel = micLevels &&
                 (MICROPHONE_LEVEL_FIELDS.contains(key) && MICROPHONE_LEVEL_CHANNELS.matcher(value).matches() ||
                  ("micInputFrames".equals(key) || "micInputChannels".equals(key)) && MUSIC_SUMMARY_NUMBER.matcher(value).matches());
-            if ((!DIAGNOSTIC_SUMMARY_FIELDS.contains(key) && !startupKey && !musicNumber && !micNumber && !micEncoder && !micLevel)
+            if ((!DIAGNOSTIC_SUMMARY_FIELDS.contains(key) && !startupKey && !musicNumber && !micNumber &&
+                    !micEncoder && !speechDecoder && !speechDecodeCpu && !duplexSpeech && !micLevel)
                     || value.length() > 48 || !value.matches("[A-Za-z0-9_.:/+-]+")) continue;
             if (summary.length() + key.length() + value.length() + 2 > summaryLimit) continue;
             if (summary.length() > 0) summary.append(' ');
@@ -1378,15 +1392,29 @@ final class CompatibilityTools {
         String pcm = between(text, " pcmCapture=", " candidates=");
         if (cards != null) out.put("alsaCardsSummary", sanitizeSummary(cards, 512));
         if (pcm != null) out.put("alsaPcmSummary", sanitizeSummary(pcm, 768));
+        boolean duplex = "duplex".equals(event);
+        StringBuilder summary = new StringBuilder();
         String highPass = tokens.optString("dsp");
-        if ("duplex".equals(event) && highPass.matches("hpfHz=[0-9]{1,3}")) {
-            StringBuilder dsp = new StringBuilder(highPass);
+        if (duplex && highPass.matches("hpfHz=[0-9]{1,3}")) {
+            summary.append(highPass);
             for (String key : new String[] {"noiseFloorRms", "gateGain", "filteredRms", "outputRms"}) {
                 String value = tokens.optString(key);
-                if (value.matches("[0-9]{1,5}")) dsp.append(' ').append(key).append('=').append(value);
+                if (value.matches("[0-9]{1,5}")) summary.append(' ').append(key).append('=').append(value);
             }
-            out.put("diagnosticSummary", dsp.toString());
         }
+        if (duplex || "echo".equals(event)) {
+            for (String key : ALSA_ECHO_COUNTERS) {
+                String value = tokens.optString(key);
+                if (!ALSA_ECHO_COUNT.matcher(value).matches()) continue;
+                if (summary.length() > 0) summary.append(' ');
+                summary.append(key).append('=').append(value);
+            }
+            if ("true".equals(tokens.optString("echoRefSnapshotBusy"))) {
+                if (summary.length() > 0) summary.append(' ');
+                summary.append("echoRefSnapshotBusy=true");
+            }
+        }
+        if (summary.length() > 0) out.put("diagnosticSummary", summary.toString());
         return out;
     }
 

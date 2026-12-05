@@ -44,11 +44,12 @@ if __name__=='__main__':
         run([sys.executable, ROOT / 'build_native_uplink_opus.py'], 'native-mic-opus')
     mic_opus_bytes = mic_opus.read_bytes()
     if not mic_opus_bytes.startswith(b'\x7fELF\x01\x01') or mic_opus_bytes[18:20] != b'\x28\x00':
-        raise SystemExit('Native microphone encoder must be ARM ELF32')
-    for method in ('nativeCreate', 'nativeEncode', 'nativeSetComplexity', 'nativeDestroy'):
+        raise SystemExit('Native Opus library must be ARM ELF32')
+    for method in ('nativeCreate', 'nativeEncode', 'nativeSetComplexity', 'nativeDestroy',
+                   'nativeCreateDecoder', 'nativeDecode', 'nativeResetDecoder', 'nativeDestroyDecoder'):
         name = ('Java_local_headunit_diplay_NativeUplinkOpus_' + method).encode('ascii')
         if name + b'\x00' not in mic_opus_bytes:
-            raise SystemExit('Missing native microphone encoder export: ' + method)
+            raise SystemExit('Missing native Opus export: ' + method)
     echo_native = Path(os.environ['DIPLAY_CALL_ECHO_NATIVE']).expanduser().resolve(strict=True)
     echo_bytes = echo_native.read_bytes()
     if not echo_bytes.startswith(b'\x7fELF\x01\x01') or echo_bytes[18:20] != b'\x28\x00':

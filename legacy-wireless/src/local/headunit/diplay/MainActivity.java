@@ -11,114 +11,20 @@ public class MainActivity extends Activity {
  static String bluetoothName(Context context){String value=context.getSharedPreferences("hybrid_settings",MODE_PRIVATE).getString(PREF_BLUETOOTH_NAME,DEFAULT_BLUETOOTH_NAME);if("DiPlay Hybrid".equals(value))value=DEFAULT_BLUETOOTH_NAME;return isValidBluetoothName(value)?value.trim():DEFAULT_BLUETOOTH_NAME;}
  static int bluetoothEirProfile(Context context,boolean carPlayDefault){return context.getSharedPreferences("hybrid_settings",MODE_PRIVATE).getInt(PREF_BT_EIR_PROFILE,carPlayDefault?1:0)==1?1:0;}
  static final String PREF_USB_BT_PEER = "usb_bt_remembered_peer";
- static final String EXTRA_RESELECT_PHONE = "reselect_phone";
  static final String EXTRA_FORCE_SOFTAP = "force_softap";
  static final String EXTRA_UNAVAILABLE_IPHONES = "unavailable_iphones";
- private static final String SWITCH_PHONE_ACTION = "更换 iPhone";
-
- private static final class UsbBtPeerChoice {
-  private static final int PENDING = -2;
-  final CountDownLatch finished = new CountDownLatch(1);
-  final java.util.concurrent.atomic.AtomicInteger selection =
-      new java.util.concurrent.atomic.AtomicInteger(PENDING);
-  AlertDialog dialog;
-
-  void complete(int value) {
-   if (selection.compareAndSet(PENDING, value)) finished.countDown();
-  }
- }
-
- private UsbBtPeerChoice usbBtPeerChoice;
-
- // The service supplies a stable snapshot and waits on its connection worker.
- static int chooseUsbBluetoothPeer(String[] labels, long timeoutMillis, Callable<Boolean> cancelled)
-     throws InterruptedException {
-  final MainActivity owner = active;
-  if (owner == null || owner.closed || labels.length == 0 || timeoutMillis <= 0
-      || Looper.myLooper() == Looper.getMainLooper() || selectionCancelled(cancelled)) return -1;
-  final UsbBtPeerChoice request = new UsbBtPeerChoice();
-  final String[] options = labels.clone();
-  for (int i = 0; i < options.length; i++) {
-   String label = options[i] == null ? "" : options[i].replaceAll(
-       "(?i)(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|[\\p{Cc}\\p{Cf}]", "").trim();
-   if (label.length() > 80) label = label.substring(0, 80);
-   options[i] = label.isEmpty() ? "\u65e0\u540d\u79f0\u8bbe\u5907 " + (i + 1) : label;
-  }
-  final long startedAt = SystemClock.elapsedRealtime();
-  owner.runOnUiThread(new Runnable() { public void run() {
-   if (active != owner || owner.closed || !owner.resumed || owner.isFinishing()
-       || !owner.connecting || owner.usbBtPeerChoice != null
-       || request.selection.get() != UsbBtPeerChoice.PENDING) {
-    request.complete(-1);
-    return;
-   }
-   owner.usbBtPeerChoice = request;
-   try {
-    request.dialog = new AlertDialog.Builder(owner)
-        .setTitle("\u9009\u62e9\u8981\u8fde\u63a5\u7684 iPhone")
-        .setItems(options, new DialogInterface.OnClickListener() {
-         public void onClick(DialogInterface dialog, int index) { request.complete(index); }
-        })
-        .setNegativeButton("\u53d6\u6d88", null)
-        .create();
-    request.dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-     public void onDismiss(DialogInterface dialog) {
-      if (owner.usbBtPeerChoice == request) owner.usbBtPeerChoice = null;
-      request.complete(-1);
-     }
-    });
-    request.dialog.setCanceledOnTouchOutside(false);
-    request.dialog.show();
-   } catch (WindowManager.BadTokenException unavailable) {
-    owner.usbBtPeerChoice = null;
-    request.complete(-1);
-   }
-  }});
-  try {
-   while (!owner.closed && active == owner && !selectionCancelled(cancelled)) {
-    long remaining = timeoutMillis - (SystemClock.elapsedRealtime() - startedAt);
-    if (remaining <= 0) break;
-    if (request.finished.await(Math.min(remaining, 200L), TimeUnit.MILLISECONDS)) {
-     return selectionCancelled(cancelled) ? -1 : request.selection.get();
-    }
-   }
-   return -1;
-  } finally {
-   request.complete(-1);
-   owner.runOnUiThread(new Runnable() { public void run() {
-    if (owner.usbBtPeerChoice == request) owner.cancelUsbBtPeerChoice();
-   }});
-  }
- }
-
- private static boolean selectionCancelled(Callable<Boolean> cancelled) {
-  if (cancelled == null) return false;
-  try { return Boolean.TRUE.equals(cancelled.call()); }
-  catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return true; }
-  catch (Exception unavailable) { return true; }
- }
-
- private void cancelUsbBtPeerChoice() {
-  UsbBtPeerChoice request = usbBtPeerChoice;
-  if (request == null) return;
-  usbBtPeerChoice = null;
-  request.complete(-1);
-  if (request.dialog != null) request.dialog.dismiss();
- }
+ static final String EXTRA_COLD_HANDOFF_PEER = "cold_handoff_peer";
  static volatile MainActivity active;final Handler uiHandler=new Handler();boolean resumed,connectPending,permissionPending,maintenance,startupBuilding=true,uiBuilt,portReceiverRegistered,splashFrameLogged;String connectionId="";long requestStartedAt,vpnPromptAt,vpnWaitMs,connectPendingSince;
  private static final String USB_BT_PERMISSION_ACTION="local.headunit.diplay.USB_BT_PERMISSION";
  private static final long BOOT_USB_BT_POLL_MS=1200L;
  private static final long BOOT_AUTO_CONNECT_WINDOW_MS=180000L;
  private static final long BOOT_AUTO_RETRY_DELAY_MS=3000L;
  private static final long RUNTIME_RECONNECT_POLL_MS=100L;
- private static final long RUNTIME_RECONNECT_COOLDOWN_MS=90000L;
- // Only read and updated by the Activity main thread.
- private static long lastRuntimeReconnectAt=-1L;
  private static final String USB_ATTACH_TOKEN_KEY="usbAttachToken";
  private static final String USB_ATTACH_STOPPED_KEY="usbAttachStopped";
- private boolean canReselectPhone, canReviewWifi, reselectPhoneForConnection;
+ private boolean canReviewWifi;
  private enum WifiPurpose {
-  SETTINGS, CONNECT, RESELECT_PHONE;
+  SETTINGS, CONNECT;
   boolean connecting() { return this != SETTINGS; }
  }
  private int wifiSetupRequest;
@@ -143,6 +49,7 @@ public class MainActivity extends Activity {
  private UsbDevice pendingUsbBtDevice, authorizedUsbBtDevice;
  private String runtimeReconnectPreviousId;
  private ArrayList<String> unavailablePhonesOnReconnect;
+ private String coldHandoffPeerOnReconnect;
  private long runtimeReconnectQueuedAt;
  private UsbBtPermissionOperation pendingUsbBtOperation;
  private PendingIntent usbBtPermissionIntent;
@@ -222,7 +129,6 @@ public class MainActivity extends Activity {
   button(root,"在线更新",new Runnable(){public void run(){CompatibilityTools.checkForUpdate(MainActivity.this);}});
   button(root,"提交日志",new Runnable(){public void run(){CompatibilityTools.open(MainActivity.this);}});
   frameRateButton=button(root,FRAME_RATE_ACTION,new Runnable(){public void run(){showFrameRateDialog();}});
-  button(root,SWITCH_PHONE_ACTION,new Runnable(){public void run(){requestPhoneSwitch();}});
   callPlaybackButton=button(root,CALL_VOLUME_ACTION,new Runnable(){public void run(){showCallPlaybackDialog();}});
   updateFrameRateButton();
   updateCallPlaybackButton();
@@ -305,7 +211,6 @@ public class MainActivity extends Activity {
  private void armBootAutoConnection(long now){
   clearHotspotRecovery();
   setForceSoftAp(false);
-  reselectPhoneForConnection=false;
   connectPending=true;
   connectPendingSince=now;
   autoConnectArmed=true;
@@ -490,7 +395,7 @@ public class MainActivity extends Activity {
    uiHandler.removeCallbacks(tryConnection);
   }
   if (prefersWifiDirect()) {
-   if (connectAfter) enqueueManualConnection(purpose);
+   if (connectAfter) enqueueManualConnection();
    return;
   }
   final int request = ++wifiSetupRequest;
@@ -670,7 +575,7 @@ public class MainActivity extends Activity {
 
  private void connectWithWifiSetup(HybridWifiSetup setup, WifiPurpose purpose) {
   if (HybridNetwork.isCurrentWifiSetup(this, setup)) {
-   enqueueManualConnection(purpose);
+   enqueueManualConnection();
   } else {
    wifiSetupChanged(purpose);
   }
@@ -747,7 +652,7 @@ public class MainActivity extends Activity {
     }
     canReviewWifi = false;
     if (connectAfter) {
-     enqueueManualConnection(purpose);
+     enqueueManualConnection();
     } else {
      showOperation("已保存车载热点口令。");
     }
@@ -912,8 +817,7 @@ public class MainActivity extends Activity {
      showOperation("正在处理上一项操作，请稍候");
      return;
     }
-    if (connecting && !SWITCH_PHONE_ACTION.equals(label)
-        && !(videoReady && ("提交日志".equals(label) || FRAME_RATE_ACTION.equals(label)
+    if (connecting && !(videoReady && ("提交日志".equals(label) || FRAME_RATE_ACTION.equals(label)
             || CALL_VOLUME_ACTION.equals(label)))) {
      showOperation("请先停止连接再操作");
      return;
@@ -1062,7 +966,6 @@ public class MainActivity extends Activity {
  }
  private void resetPermissionConnectionRequest(){
   clearRuntimeReconnect();
-  reselectPhoneForConnection=false;
   requestStartedAt=0;
   vpnWaitMs=0;
   connectPending=false;
@@ -1072,6 +975,7 @@ public class MainActivity extends Activity {
   if(runtimeReconnectPreviousId==null)return;
   runtimeReconnectPreviousId=null;
   unavailablePhonesOnReconnect=null;
+  coldHandoffPeerOnReconnect=null;
   runtimeReconnectQueuedAt=0;
   authorizedUsbBtDevice=null;
  }
@@ -1081,14 +985,13 @@ public class MainActivity extends Activity {
   catch(Exception ignored){}
  }
 
- private boolean enqueueRuntimeReconnect(UsbDevice previous,String previousId,long now,ArrayList<String> unavailablePhones,long startedAt){
+ private boolean enqueueRuntimeReconnect(UsbDevice previous,String previousId,long now,ArrayList<String> unavailablePhones,
+                                         long startedAt,String coldHandoffPeer){
   if(previous==null||closed)return false;
   boolean switchPhone=unavailablePhones!=null&&!unavailablePhones.isEmpty();
-  if(switchPhone&&!WirelessPhoneReconnect.canContinueSelection(startedAt,now))return false;
-  if(!switchPhone&&lastRuntimeReconnectAt>=0&&now-lastRuntimeReconnectAt<RUNTIME_RECONNECT_COOLDOWN_MS){
-   recordRuntimeReconnect("retry_skipped","cooldown_active");
-   return false;
-  }
+  boolean resumeColdHandoff=WirelessPhoneReconnect.isBluetoothAddress(coldHandoffPeer);
+  boolean continuingSelection=switchPhone||resumeColdHandoff;
+  if(continuingSelection&&!WirelessPhoneReconnect.canContinueSelection(startedAt,now))return false;
   UsbManager manager=(UsbManager)getSystemService(Context.USB_SERVICE);
   UsbDevice current=currentUsbDevice(manager,previous);
   if(current==null||!UsbBluetoothProbe.isCandidate(current)||!manager.hasPermission(current)){
@@ -1096,28 +999,29 @@ public class MainActivity extends Activity {
    return false;
   }
   clearHotspotRecovery();
-  reselectPhoneForConnection=false;
   runtimeReconnectPreviousId=previousId;
   unavailablePhonesOnReconnect=switchPhone?unavailablePhones:null;
-  if(switchPhone)requestStartedAt=startedAt;
+  coldHandoffPeerOnReconnect=resumeColdHandoff?coldHandoffPeer:null;
+  if(continuingSelection)requestStartedAt=startedAt;
   runtimeReconnectQueuedAt=now;
   authorizedUsbBtDevice=current;
-  if(!switchPhone)lastRuntimeReconnectAt=now;
   connectPending=true;
   connectPendingSince=now;
-  recordRuntimeReconnect("retry_queued",switchPhone?"first_phone_not_projecting":"confirmed_runtime_failure");
+  recordRuntimeReconnect("retry_queued",resumeColdHandoff?"first_pairing_handoff":
+      switchPhone?"first_phone_not_projecting":"confirmed_runtime_failure");
   if(connectionProgress!=null)connectionProgress.resetForAttempt();
   setConnectionStage("BT_PHONE_RETRY","正在释放上一次投屏，随后自动重连。");
   setProjectionMode(projectionMode);
   status.setText("正在恢复 CarPlay");
-  showOperation(switchPhone?"正在尝试另一台已配对的 iPhone。":"等上一次连接释放后，将自动重连一次。");
+  showOperation(resumeColdHandoff?"正在自动续接刚配对的 iPhone。":
+      switchPhone?"正在尝试另一台已配对的 iPhone。":"等上一次连接释放后，将自动重连一次。");
   scheduleConnection(0);
   return true;
  }
 
  private boolean expireRuntimeReconnect(long now){
   if(runtimeReconnectPreviousId==null)return false;
-  boolean selectionExpired=unavailablePhonesOnReconnect!=null&&
+  boolean selectionExpired=(unavailablePhonesOnReconnect!=null||coldHandoffPeerOnReconnect!=null)&&
       !WirelessPhoneReconnect.canContinueSelection(requestStartedAt,now);
   if(!selectionExpired&&now-runtimeReconnectQueuedAt<CONNECT_QUEUE_TIMEOUT_MS)return false;
   recordRuntimeReconnect("retry_expired","wait_for_resources");
@@ -1148,9 +1052,9 @@ public class MainActivity extends Activity {
  }
  void stopConnection(){
   if(videoCalibration.isActive()){videoCalibration.cancel();return;}
-  cancelUsbBtPeerChoice();stopConnectionCore(true);
+  stopConnectionCore(true);
  }
- void stopConnectionForCalibration(){cancelUsbBtPeerChoice();stopConnectionCore(false);}
+ void stopConnectionForCalibration(){stopConnectionCore(false);}
  private void stopConnectionCore(boolean userRequested){
   wifiSetupRequest++;
   clearHotspotRecovery();
@@ -1249,51 +1153,10 @@ public class MainActivity extends Activity {
    showOperation("\u5df2\u6062\u590d\u5f53\u524d CarPlay \u8fde\u63a5");
    return;
   }
-  if(canReselectPhone){
-   new AlertDialog.Builder(this)
-       .setTitle("连接 iPhone")
-       .setMessage("可以用现有记录重试，也可以重新选择同一台 iPhone，确认本次投屏使用的手机。")
-       .setPositiveButton("重试",new DialogInterface.OnClickListener(){
-        public void onClick(DialogInterface dialog,int which){
-         checkWifiSetup(WifiPurpose.CONNECT);
-        }
-       })
-       .setNeutralButton("重新选择手机",new DialogInterface.OnClickListener(){
-        public void onClick(DialogInterface dialog,int which){
-         requestPhoneSwitch();
-        }
-       })
-       .setNegativeButton("取消",null)
-       .show();
-   return;
-  }
   checkWifiSetup(WifiPurpose.CONNECT);
  }
 
- private void requestPhoneSwitch(){
-  if(closed||busy||maintenance||videoCalibration.isActive())return;
-  if(permissionPending){
-   showOperation("请先完成当前 USB 授权，再更换 iPhone。");
-   return;
-  }
-  if(!connecting&&runtimeReconnectPreviousId==null&&WiredService.currentConnectionId().isEmpty()){
-   checkWifiSetup(WifiPurpose.RESELECT_PHONE);
-   return;
-  }
-  new AlertDialog.Builder(this).setTitle(SWITCH_PHONE_ACTION)
-   .setMessage("当前连接将停止。请在要连接的 iPhone 上打开「设置 → 蓝牙」。")
-   .setPositiveButton("停止并搜索",new DialogInterface.OnClickListener(){
-    public void onClick(DialogInterface dialog,int which){
-     if(closed||busy||maintenance||permissionPending||videoCalibration.isActive())return;
-     cancelUsbBtPeerChoice();
-     stopConnectionCore(false);
-     checkWifiSetup(WifiPurpose.RESELECT_PHONE);
-    }
-   }).setNegativeButton("取消",null).show();
- }
-
- private void enqueueManualConnection(WifiPurpose purpose) {
-  reselectPhoneForConnection=purpose==WifiPurpose.RESELECT_PHONE;
+ private void enqueueManualConnection() {
   canReviewWifi = false;
   clearBootAutoConnection();
   connectPending=true;
@@ -1378,8 +1241,8 @@ public class MainActivity extends Activity {
    }});
   }catch(Exception ignored){}
  }
- protected void onPause(){resumed=false;if(vehicleCapabilityCheck!=null)vehicleCapabilityCheck.dismiss();if(projectionTouch!=null)projectionTouch.setEnabled(false);videoCalibration.onPause();if(hotspotSettingsReturnPurpose!=null)leftForHotspotSettings=true;if(hotspotPrompt!=null)hotspotPrompt.dismiss();if(connectPending&&!connecting)recordBootWait("activity_background");cancelUsbBtPeerChoice();if(uiBuilt){lifecycle("pause");if(preview!=null)WiredService.detachSurface(this);}uiHandler.removeCallbacks(tryConnection);super.onPause();}
- protected void onStop(){cancelUsbBtPeerChoice();if(uiBuilt)lifecycle("background");super.onStop();}
+ protected void onPause(){resumed=false;if(vehicleCapabilityCheck!=null)vehicleCapabilityCheck.dismiss();if(projectionTouch!=null)projectionTouch.setEnabled(false);videoCalibration.onPause();if(hotspotSettingsReturnPurpose!=null)leftForHotspotSettings=true;if(hotspotPrompt!=null)hotspotPrompt.dismiss();if(connectPending&&!connecting)recordBootWait("activity_background");if(uiBuilt){lifecycle("pause");if(preview!=null)WiredService.detachSurface(this);}uiHandler.removeCallbacks(tryConnection);super.onPause();}
+ protected void onStop(){if(uiBuilt)lifecycle("background");super.onStop();}
  public static boolean wheelProbeActive(){return false;}
  static boolean isWheelDiagnosticKey(int code){
   return code==KeyEvent.KEYCODE_VOLUME_UP||code==KeyEvent.KEYCODE_VOLUME_DOWN||
@@ -1529,10 +1392,9 @@ public class MainActivity extends Activity {
   }
   if(requestStartedAt==0)requestStartedAt=SystemClock.elapsedRealtime();
   ArrayList<String> unavailablePhones=unavailablePhonesOnReconnect;
+  String coldHandoffPeer=coldHandoffPeerOnReconnect;
   clearRuntimeReconnect();
-  boolean reselectPhone=reselectPhoneForConnection;
-  currentWifiPurpose=reselectPhone?WifiPurpose.RESELECT_PHONE:WifiPurpose.CONNECT;
-  reselectPhoneForConnection=false;
+  currentWifiPurpose=WifiPurpose.CONNECT;
   bootUsbBtGrantWaiting=false;
   connectionId=UUID.randomUUID().toString();
   connecting=true;videoReady=false;probeAddress=null;uiStage="CONNECT_START";
@@ -1548,16 +1410,16 @@ public class MainActivity extends Activity {
   try{
    Intent launch=new Intent(this,WiredService.class).putExtra("connection_id",connectionId)
        .putExtra("request_started_at",requestStartedAt).putExtra("usb_bt_device",usbBtDevice)
-        .putExtra(EXTRA_RESELECT_PHONE,reselectPhone).putExtra("boot_auto_connect",autoConnectArmed)
+        .putExtra("boot_auto_connect",autoConnectArmed)
         .putExtra("runtime_reconnect",runtimeReconnect).putExtra(EXTRA_FORCE_SOFTAP,forceSoftAp);
    projectionConfig.writeTo(launch);
    if(unavailablePhones!=null)launch.putStringArrayListExtra(EXTRA_UNAVAILABLE_IPHONES,unavailablePhones);
+   if(coldHandoffPeer!=null)launch.putExtra(EXTRA_COLD_HANDOFF_PEER,coldHandoffPeer);
    if(benchmarkFps>0)launch.putExtra(WiredService.EXTRA_BENCHMARK_FPS,benchmarkFps);
    startService(launch);
    if(runtimeReconnect)recordRuntimeReconnect("service_launch","same_authorized_adapter");
    recordAutoConnectDecision("service_launch","usb_ready",null,0);
    resetBootWaitEvidence();
-   canReselectPhone=false;
   }catch(RuntimeException e){
    if(runtimeReconnect)recordRuntimeReconnect("retry_failed","service_start_exception");
    recordAutoConnectDecision("service_launch_failed","service_start_exception",e.getClass().getSimpleName(),0);
@@ -1572,12 +1434,13 @@ public class MainActivity extends Activity {
    handleConnectionStatus(intent.getStringExtra("connection_id"),intent.getStringExtra("stage"),
        intent.getStringExtra("message"),intent.getBooleanExtra("boot_retryable",false),
        recoveryDevice instanceof UsbDevice?(UsbDevice)recoveryDevice:null,
-       intent.getStringArrayListExtra(EXTRA_UNAVAILABLE_IPHONES),intent.getLongExtra("request_started_at",0));
+       intent.getStringArrayListExtra(EXTRA_UNAVAILABLE_IPHONES),intent.getLongExtra("request_started_at",0),
+       intent.getStringExtra(EXTRA_COLD_HANDOFF_PEER));
   }
  };
 
  private void handleConnectionStatus(String id,String stage,String message,boolean bootRetryable,UsbDevice recoveryDevice,
-                                     ArrayList<String> unavailablePhones,long startedAt){
+                                     ArrayList<String> unavailablePhones,long startedAt,String coldHandoffPeer){
   if(id==null||id.isEmpty()||!id.equals(connectionId)||stage==null)return;
   if("WIFI_DIRECT_FALLBACK".equals(stage)){
    setForceSoftAp(true);
@@ -1596,7 +1459,9 @@ public class MainActivity extends Activity {
   if(!"DISCONNECTED".equals(stage)&&!"STOPPED".equals(stage)&&!"FAILED".equals(stage))return;
 
   long now=SystemClock.elapsedRealtime();
-  boolean retry="FAILED".equals(stage)&&bootRetryable&&autoConnectArmed&&!autoConnectRetryUsed
+  boolean explicitContinuation=WirelessPhoneReconnect.isBluetoothAddress(coldHandoffPeer)||
+      (unavailablePhones!=null&&!unavailablePhones.isEmpty());
+  boolean retry="FAILED".equals(stage)&&bootRetryable&&!explicitContinuation&&autoConnectArmed&&!autoConnectRetryUsed
       &&now+BOOT_AUTO_RETRY_DELAY_MS<autoConnectDeadlineAt;
   if("FAILED".equals(stage)){
    if(retry)recordAutoConnectDecision("retry_queued","transient_failure",null,BOOT_AUTO_RETRY_DELAY_MS);
@@ -1629,12 +1494,11 @@ public class MainActivity extends Activity {
    return;
   }
   clearBootAutoConnection();
-  if("FAILED".equals(stage)&&enqueueRuntimeReconnect(recoveryDevice,id,now,unavailablePhones,startedAt))return;
+  if("FAILED".equals(stage)&&enqueueRuntimeReconnect(recoveryDevice,id,now,unavailablePhones,startedAt,coldHandoffPeer))return;
   setProjectionMode(false);
 
   if("FAILED".equals(stage)){
    status.setText("连接未完成");
-   canReselectPhone=message!=null&&message.startsWith("IOException: BT_RESELECT_PHONE ");
    canReviewWifi=message!=null&&message.startsWith(WIFI_REVIEW_FAILURE);
    if(message!=null&&message.startsWith(P2P_HOTSPOT_ACTIVE_FAILURE)){
     String detail=message.substring(P2P_HOTSPOT_ACTIVE_FAILURE.length()).split(" → ",2)[0];
@@ -1651,8 +1515,7 @@ public class MainActivity extends Activity {
     String detail=message.substring(WIFI_REVIEW_FAILURE.length()).split(" → ",2)[0];
     showOperation(detail+" 点击「连接」可检查后重试。");
    }else{
-    String phoneError=canReselectPhone?message.substring("IOException: BT_RESELECT_PHONE ".length()).split(" → ",2)[0]:null;
-    showOperation(canReselectPhone?phoneError+" 点击「连接」可重试或重新选择。":connectionFailureSummary(message));
+    showOperation(connectionFailureSummary(message));
    }
   }else if("DISCONNECTED".equals(stage)){
    status.setText("连接已断开");
@@ -1668,5 +1531,5 @@ public class MainActivity extends Activity {
  static JSONArray snapshot(Context c)throws Exception{return DiagnosticLog.snapshot(c);}
  static void acknowledge(Context c,JSONArray rows)throws Exception{DiagnosticLog.acknowledge(c,rows);}
  String asset(String name)throws Exception{BufferedReader r=new BufferedReader(new InputStreamReader(getAssets().open(name),"UTF-8"));try{return r.readLine().trim();}finally{r.close();}}
-  public void onDestroy(){if(connectPending&&!connecting)recordAutoConnectDecision("queue_cancelled","activity_destroyed",null,0);closed=true;videoCalibration.destroy();if(frameRateDialog!=null)frameRateDialog.dismiss();if(callPlaybackDialog!=null)callPlaybackDialog.dismiss();clearRuntimeReconnect();clearHotspotRecovery();OnlineUpdate.cancel(this);cancelUsbBtPeerChoice();startupBuilding=false;connectPending=false;connectPendingSince=0;uiHandler.removeCallbacksAndMessages(null);if(preview!=null)WiredService.detachSurface(this);if(active==this)active=null;if(portReceiverRegistered)try{unregisterReceiver(portStatus);}catch(Exception ignored){}clearUsbBluetoothPermission();authorizedUsbBtDevice=null;worker.shutdown();super.onDestroy();}
+  public void onDestroy(){if(connectPending&&!connecting)recordAutoConnectDecision("queue_cancelled","activity_destroyed",null,0);closed=true;videoCalibration.destroy();if(frameRateDialog!=null)frameRateDialog.dismiss();if(callPlaybackDialog!=null)callPlaybackDialog.dismiss();clearRuntimeReconnect();clearHotspotRecovery();OnlineUpdate.cancel(this);startupBuilding=false;connectPending=false;connectPendingSince=0;uiHandler.removeCallbacksAndMessages(null);if(preview!=null)WiredService.detachSurface(this);if(active==this)active=null;if(portReceiverRegistered)try{unregisterReceiver(portStatus);}catch(Exception ignored){}clearUsbBluetoothPermission();authorizedUsbBtDevice=null;worker.shutdown();super.onDestroy();}
 }
