@@ -18,7 +18,9 @@
 | 版本 | 下载 | 连接与安装 |
 | --- | --- | --- |
 | **有线 CarPlay 0.44.52** | [**下载有线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/v0.44.52/DiPlay_API17_0.44.52.apk) | USB 数据线连接 iPhone，支持最高 60 FPS 配置与双指触控转发。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.52) |
-| **无线 CarPlay 0.1.117** | [**下载无线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.117/DiPlay_API17_0.1.117-auto-evidence.apk) | 实车使用绿联 CM591（`10D7:B012`），iPhone 自动加入车机的 Wi-Fi Direct 局域网。默认 20 FPS，可调至 60 FPS。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.117) |
+| **无线 CarPlay 0.1.148 正式版** | [**下载无线 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.148/DiPlay_API17_0.1.148-phone-enrollment-test.apk) | 已配对的 iPhone 可自动切换，优先连接上次成功投屏的手机，失败后尝试其他已配对手机。[版本说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.148) |
+
+**无线多手机切换。** 有用户反馈，0.1.148 已能在已配对的 iPhone 之间自动切换。车机先通过蓝牙选择手机，再核对 Wi-Fi 投屏会话的身份，处理旧配对记录重叠时连接卡在第 10 步的问题。无线旧版仍可从 [0.1.117 发布页](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.117) 下载。
 
 ### 最新测试版
 
@@ -50,7 +52,7 @@
 - **有线 0.44.60** 改进快速拔插切换，按本次 USB 授权请求和当前设备确认连接，避免旧手机的授权或画面回调影响下一台。[下载与更新说明](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.60-phone-switch-test)
 - **无线 0.1.125** 优先连接上次成功投屏的 iPhone，确认失败后继续尝试其他已配对手机。换手机时核对投屏身份，并妥善处理旧会话结束和超时事件。[下载与更新说明](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.125-phone-selection-test)
 
-两份测试版均通过 API 17 APK 签名校验和本地回归测试，分别通过 523 项和 348 项。多手机切换仍待实车验证。
+两份测试版分别通过 API 17 APK 签名校验和 523 项、348 项本地回归测试。上述测试版发布时，多手机切换仍待实车验证。
 
 **反馈只填问题。** 两版都会自动把可读取的原厂车型代码、固件版本、ALSA 声卡与采集路径、通话诊断和方向盘事件放进同一份报告。停车复现问题后，在车机里写一句现象并提交即可。 [反馈与隐私](docs/COMPATIBILITY_TESTING.md)
 
@@ -64,7 +66,7 @@
 
 ## 实测车型
 
-有线和无线版目前都只在下图这台 **2018 款比亚迪宋 DM** 上实测。车机为 Freescale MX9A0、Android 4.2.2 / API 17，固件 `V4.2.2.30.170830`，屏幕分辨率 1024 × 600。手机为 iPhone 15 Pro Max，系统为 iOS 26.2.1。无线版实测使用绿联 CM591，CM390 代码参考上游项目，尚未实车测试。
+维护者最初用下图这台 **2018 款比亚迪宋 DM** 测试了有线和无线移植。车机为 Freescale MX9A0、Android 4.2.2 / API 17，固件 `V4.2.2.30.170830`，屏幕分辨率 1024 × 600。手机为 iPhone 15 Pro Max，系统为 iOS 26.2.1。维护者的无线实测使用绿联 CM591，CM390 支持参考上游项目。无线 0.1.148 的多手机切换另有用户实车成功反馈，具体手机和适配器型号未确认。
 
 <img src="docs/images/tested-byd-song-dm-2018.png" width="520" alt="有线和无线 CarPlay 实测车辆，白色 2018 款比亚迪宋 DM">
 
@@ -119,5 +121,5 @@
 ## 构建
 
 - 有线源码在 [`v0.44.52` 标签的 `legacy/`](https://github.com/hange3514/DiPlay-API17/tree/v0.44.52/legacy)，参见[有线构建说明](docs/BUILD.md)。
-- 无线源码在 [`wireless-v0.1.117` 标签的 `legacy-wireless/`](https://github.com/hange3514/DiPlay-API17/tree/wireless-v0.1.117/legacy-wireless)，参见[无线构建说明](https://github.com/hange3514/DiPlay-API17/blob/wireless-v0.1.117/legacy-wireless/BUILD.md)。
+- 无线源码在 [`wireless-v0.1.148` 标签的 `legacy-wireless/`](https://github.com/hange3514/DiPlay-API17/tree/wireless-v0.1.148/legacy-wireless)，参见[无线构建说明](https://github.com/hange3514/DiPlay-API17/blob/wireless-v0.1.148/legacy-wireless/BUILD.md)。
 - API 17 编译所需工具链及 Android SDK 组件需自行准备。自签名 APK 要和车机上已有版本签名一致才能覆盖安装。 [历史版本](https://github.com/hange3514/DiPlay-API17/releases)
