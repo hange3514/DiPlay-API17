@@ -7,7 +7,7 @@
 | 版本 | 下载和说明 | 适用方式 |
 | --- | --- | --- |
 | **有线 0.44.75** | [**下载 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/v0.44.75/DiPlay_API17_0.44.75-app-voice-playout.apk) · [发布说明及校验文件](https://github.com/hange3514/DiPlay-API17/releases/tag/v0.44.75) | iPhone 通过 USB 数据线连接。改善双向语音、通话和原车兼容性。 |
-| **无线 0.1.148** | [**下载 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.148/DiPlay_API17_0.1.148-phone-enrollment-test.apk) · [发布说明及校验文件](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.148) | USB 蓝牙适配器配合车机 Wi-Fi Direct。修复多 iPhone 自动切换。 |
+| **无线 0.1.148** | [**下载 APK**](https://github.com/hange3514/DiPlay-API17/releases/download/wireless-v0.1.148/DiPlay_API17_0.1.148-phone-enrollment-test.apk) · [发布说明及校验文件](https://github.com/hange3514/DiPlay-API17/releases/tag/wireless-v0.1.148) | CM390 或 CM591 配合车机 Wi-Fi Direct，支持多 iPhone 自动切换。 |
 
 两个 APK 都支持 **Android 4.2.2 / API 17、ARMv7**。同签名的旧版可以覆盖安装。GitHub 提供与各自在线更新通道相同的安装包，已更新至上表版本的用户无需重新安装。无线包保留实车验证时的版本名后缀。
 
@@ -20,8 +20,21 @@
 ## 开机自动连接，全程免系统 VPN
 
 - **有线。** 首次插线时，允许 DiPlay 访问 USB 设备，并在 iPhone 上确认 CarPlay。若车机弹出图库访问 iPhone 的窗口，选择「取消」。开启自动连接后，车机会在开机时检测设备，插入哪台 iPhone 就连接哪台。
-- **无线。** 插入外置 USB 蓝牙适配器，保持 iPhone 蓝牙和 Wi-Fi 开启，并在两端完成首次配对和 CarPlay 确认。投屏所需的 Wi-Fi Direct 群组由支持该能力的车机创建，iPhone 自动加入。使用前关闭车机普通热点，车载移动数据可以保持开启。推荐实测使用过的绿联 CM591（USB ID `10D7:B012`）。
+- **无线。** 插入外置 USB 蓝牙适配器，保持 iPhone 蓝牙和 Wi-Fi 开启，并在两端完成首次配对和 CarPlay 确认。投屏所需的 Wi-Fi Direct 群组由支持该能力的车机创建，iPhone 自动加入。使用前关闭车机普通热点，车载移动数据可以保持开启。两款实测可用的外置蓝牙为绿联 CM390 和 CM591。 [适配器与连接原理](#无线蓝牙适配器与连接原理)
 - **在应用内处理网络。** 有线版将 USB NCM 上的 IPv6、TCP、UDP 交给 APK 内的 lwIP 协议栈。无线版使用车机 Wi-Fi Direct 的本地链路。两种方式在日常使用时均无需创建 Android 系统 VPN 或重复确认 VPN 授权。
+
+## 无线蓝牙适配器与连接原理
+
+**CM390 和 CM591 都已实测可以连接无线 CarPlay。** 在维护者的测试环境中，**CM390 连得更快**。
+
+| USB 蓝牙适配器 | 本项目的底层连接方式 |
+| --- | --- |
+| **绿联 CM390** | Realtek RTL8761BU 系列，实测 USB ID `2B89:6275`。应用在识别到需要补丁的控制器时，通过 USB HCI 加载固件。正常回连会先尝试已配对 iPhone，还可发布 CarPlay 蓝牙发现信息，接受手机发起的连接。 |
+| **绿联 CM591** | Actions ATS2851，USB ID `10D7:B012`。使用芯片自带固件，应用按该芯片的 HCI 响应处理可发现状态。在本项目中优先由车机主动连接已配对手机，首次配对时可主动搜索和连接。 |
+
+**蓝牙负责建立会话。** DiPlay 通过 USB HCI 直接操作适配器，在应用内处理经典蓝牙连接、服务发现、配对与 RFCOMM。iAP2 通过 RFCOMM 完成认证和投屏邀请，iPhone 随后加入车机的 Wi‑Fi Direct 网络。画面、声音和触控数据通过 Wi‑Fi 传输。
+
+**连接速度受回连流程影响。** 两款芯片的初始化、设备发现和回连策略有差别。在等待回连时，CM390 可接受 iPhone 主动建立的蓝牙连接，随后进入 iAP2。CM591 主动连接时如果手机暂时未响应，可能需要重试。这些是代码中影响此前等待时间的环节。实测结论适用于本次测试环境，投屏后的画面和声音还取决于 Wi‑Fi 链路及车机处理能力。 [蓝牙初始化源码](https://github.com/hange3514/DiPlay-API17/blob/wireless-v0.1.148/legacy-wireless/src/com/shilapi/xcertplay/usbbt/UsbBtFirmwareLoader.kt#L117) · [自动回连与设备选择源码](https://github.com/hange3514/DiPlay-API17/blob/wireless-v0.1.148/legacy-wireless/src/local/headunit/diplay/WiredService.kt#L1609) · [Bluetooth SIG 的 USB HCI 规范](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-62/out/en/host-controller-interface/usb-transport-layer.html)
 
 ## 两个正式版的功能
 
@@ -46,7 +59,7 @@
 
 ## 实测车型和兼容性
 
-维护者用下图这台 **2018 款比亚迪宋 DM** 测试了有线与无线移植。车机为 Freescale MX9A0、Android 4.2.2 / API 17、固件 `V4.2.2.30.170830`、屏幕 1024 × 600。手机为 **iPhone 15 Pro Max / iOS 26.2.1**，无线使用 **绿联 CM591**。CM390 支持参考上游代码，尚无本项目的实车验证。
+维护者用下图这台 **2018 款比亚迪宋 DM** 测试了有线与无线移植。车机为 Freescale MX9A0、Android 4.2.2 / API 17、固件 `V4.2.2.30.170830`、屏幕 1024 × 600。手机为 **iPhone 15 Pro Max / iOS 26.2.1**，无线已实测 **绿联 CM390 与 CM591**，本次测试中 CM390 连接更快。
 
 - 有线 0.44.75 通过 **573 项本地回归**及 API 17 签名校验。上文车型信息为项目的实车参考环境。
 - 无线 0.1.148 通过 **227 项本地回归**及 API 17 签名校验，已收到多 iPhone 切换正常的实车反馈。
