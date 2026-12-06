@@ -12,6 +12,22 @@ class NcmStartupGateTest {
    gate.start();assertTrue(result.get(1,TimeUnit.SECONDS))
   }finally{gate.close();worker.shutdownNow()}
  }
+ @Test fun timedWaitWakesOnStartAndOnClose() {
+  for (open in listOf(true, false)) {
+   val gate = NcmStartupGate()
+   val worker = Executors.newSingleThreadExecutor()
+   try {
+    val waiting = CountDownLatch(1)
+    val result = worker.submit(Callable { waiting.countDown(); gate.awaitReady(5000) })
+    assertTrue(waiting.await(1, TimeUnit.SECONDS))
+    if (open) gate.start() else gate.close()
+    assertEquals(open, result.get(1, TimeUnit.SECONDS))
+   } finally {
+    gate.close()
+    worker.shutdownNow()
+   }
+  }
+ }
  @Test fun closingDuringAuthenticationWakesWithoutSending(){
   val gate=NcmStartupGate();val worker=Executors.newSingleThreadExecutor()
   try{val result=worker.submit(Callable{gate.await()});gate.close();assertFalse(result.get(1,TimeUnit.SECONDS))}

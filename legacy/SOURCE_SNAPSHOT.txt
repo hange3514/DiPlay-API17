@@ -1,3 +1,3 @@
-DiPlay API17 wired 0.44.75
-Source for the APK attached to the GitHub Release v0.44.75.
-APK versionName 0.44.75-app-voice-playout, versionCode 210.
+DiPlay API17 wired AC822X compatibility test 0.44.82
+APK versionName 0.44.82-ac822x-wired-compat-test, versionCode 217.
+Public source snapshot excludes local signing credentials and accessory identity assets.

@@ -1,8 +1,10 @@
 package com.shilapi.xcertplay.transport
 
 import android.util.Xml
+import com.shilapi.xcertplay.airplay.BplistCodec
 import com.shilapi.xcertplay.compat.Base64Compat
 import java.io.Closeable
+import java.io.IOException
 import java.io.StringReader
 import org.xmlpull.v1.XmlPullParser
 
@@ -13,6 +15,9 @@ sealed class LockdownPlistValue {
     data class Integer(val value: Long) : LockdownPlistValue()
     data class Boolean(val value: kotlin.Boolean) : LockdownPlistValue()
 
+    /** A validated supplemental value which cannot stand in for a known response field. */
+    internal object Supplemental : LockdownPlistValue()
+
     class Data(bytes: ByteArray) : LockdownPlistValue() {
         private val value = bytes.copyOf()
 
@@ -21,17 +26,31 @@ sealed class LockdownPlistValue {
     }
 }
 
+internal enum class LockdownReplyProblem(val token: String) {
+    HEADER_EOF("header_eof"),
+    TRUNCATED_HEADER("truncated_header"),
+    BODY_EOF("body_eof"),
+    HEADER_TIMEOUT("header_timeout"),
+    BODY_TIMEOUT("body_timeout"),
+    INVALID_LENGTH("invalid_length"),
+    INVALID_XML("invalid_xml"),
+    INVALID_BINARY("invalid_binary"),
+}
+
+internal class LockdownReplyFailure(val problem: LockdownReplyProblem) :
+    IOException("Lockdown reply " + problem.token)
+
 /**
  * Blocking Lockdown plist framing over one already-connected USBMUX TCP byte stream.
  *
- * A frame is a four-byte big-endian XML plist byte length followed by UTF-8 XML. This class does
- * not pair, start a session or service, negotiate TLS, or establish any CarPlay/carkit session.
- * Calls may block and must run away from Android's main thread.
+ * A frame uses a four-byte big-endian length. Outbound dictionaries use UTF-8 XML. The
+ * compatibility receiver also understands binary plist replies. Calls run off the main thread.
  */
-class LockdownPlistChannel(
+class LockdownPlistChannel @JvmOverloads constructor(
     private val connection: BlockingDuplexByteStream,
     private val maximumMessageBytes: Int = DEFAULT_MAXIMUM_MESSAGE_BYTES,
     private val defaultTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+    private val compatibilityReplies: Boolean = false,
 ) : Closeable {
     private val stateLock = Any()
     private val ioLock = Any()
@@ -53,7 +72,7 @@ class LockdownPlistChannel(
         sendLocked(message)
     }
 
-    /** Receives one root dictionary, consuming exactly one framed XML plist. */
+    /** Receives one framed root dictionary. */
     fun receive(timeoutMillis: Long = defaultTimeoutMillis): LockdownPlistValue.Dictionary = synchronized(ioLock) {
         checkOpen()
         receiveLocked(timeoutMillis)
@@ -112,33 +131,80 @@ class LockdownPlistChannel(
     private fun receiveLocked(timeoutMillis: Long): LockdownPlistValue.Dictionary {
         validateTimeout(timeoutMillis)
         val deadlineNanos = System.nanoTime() + timeoutMillis * NANOS_PER_MILLISECOND
-        val header = readFully(LENGTH_BYTES, deadlineNanos)
+        val header = readFully(LENGTH_BYTES, deadlineNanos, header = true)
         val length = readU32(header, 0)
         if (length !in 1..maximumMessageBytes.toLong()) {
+            if (compatibilityReplies) throw LockdownReplyFailure(LockdownReplyProblem.INVALID_LENGTH)
             throw IphoneUsbException.Protocol("Invalid Lockdown plist message length $length (maximum $maximumMessageBytes)")
         }
-        val xml = readFully(length.toInt(), deadlineNanos)
-        return parse(xml)
+        val body = readFully(length.toInt(), deadlineNanos, header = false)
+        if (!compatibilityReplies) return parse(body)
+        if (body.size >= BINARY_MAGIC.size && BINARY_MAGIC.indices.all { body[it] == BINARY_MAGIC[it] }) {
+            return try {
+                convertBinaryValue(BplistCodec.decode(body)) as? LockdownPlistValue.Dictionary
+                    ?: throw IllegalArgumentException("Binary Lockdown root is not a dictionary")
+            } catch (_: IllegalArgumentException) {
+                throw LockdownReplyFailure(LockdownReplyProblem.INVALID_BINARY)
+            }
+        }
+        return try {
+            parse(body)
+        } catch (_: IphoneUsbException.Protocol) {
+            throw LockdownReplyFailure(LockdownReplyProblem.INVALID_XML)
+        }
     }
 
-    private fun readFully(byteCount: Int, deadlineNanos: Long): ByteArray {
+    private fun readFully(byteCount: Int, deadlineNanos: Long, header: Boolean): ByteArray {
         val result = ByteArray(byteCount)
         var offset = 0
         while (offset < result.size) {
             val remainingNanos = deadlineNanos - System.nanoTime()
-            if (remainingNanos <= 0) {
-                throw IphoneUsbException.TimedOut("Timed out while reading Lockdown plist frame")
-            }
+            if (remainingNanos <= 0) throw frameTimeout(header)
             val timeoutMillis = maxOf(1L, (remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND)
             val chunk = connection.recv(result.size - offset, timeoutMillis)
-                ?: throw IphoneUsbException.TimedOut("Timed out while reading Lockdown plist frame")
+                ?: throw frameTimeout(header)
             if (chunk.isEmpty()) {
+                if (compatibilityReplies) {
+                    val problem = when {
+                        !header -> LockdownReplyProblem.BODY_EOF
+                        offset == 0 -> LockdownReplyProblem.HEADER_EOF
+                        else -> LockdownReplyProblem.TRUNCATED_HEADER
+                    }
+                    throw LockdownReplyFailure(problem)
+                }
                 throw IphoneUsbException.Protocol("USBMUX TCP stream ended inside a Lockdown plist frame")
             }
             chunk.copyInto(result, offset)
             offset += chunk.size
         }
         return result
+    }
+
+    private fun frameTimeout(header: Boolean): IOException {
+        if (!compatibilityReplies) {
+            return IphoneUsbException.TimedOut("Timed out while reading Lockdown plist frame")
+        }
+        val problem = if (header) LockdownReplyProblem.HEADER_TIMEOUT else LockdownReplyProblem.BODY_TIMEOUT
+        return LockdownReplyFailure(problem)
+    }
+
+    // BplistCodec bounds allocations, nesting, and expanded visits before conversion.
+    private fun convertBinaryValue(value: Any?): LockdownPlistValue = when (value) {
+        is Map<*, *> -> {
+            require(value.size <= MAXIMUM_DICTIONARY_ENTRIES)
+            val entries = LinkedHashMap<String, LockdownPlistValue>(value.size)
+            value.forEach { (key, entry) ->
+                require(key is String)
+                entries[key] = convertBinaryValue(entry)
+            }
+            LockdownPlistValue.Dictionary(entries)
+        }
+        is String -> LockdownPlistValue.Text(value)
+        is Long -> LockdownPlistValue.Integer(value)
+        is kotlin.Boolean -> LockdownPlistValue.Boolean(value)
+        is ByteArray -> LockdownPlistValue.Data(value)
+        is List<*>, is java.util.Date, is Float, is Double, null -> LockdownPlistValue.Supplemental
+        else -> throw IllegalArgumentException("Unsupported binary Lockdown value")
     }
 
     private fun parse(xml: ByteArray): LockdownPlistValue.Dictionary {
@@ -218,7 +284,40 @@ class LockdownPlistChannel(
                     throw IphoneUsbException.Protocol("Invalid base64 Lockdown plist data")
                 }
             }
+            "array", "date", "real" -> {
+                if (!compatibilityReplies) {
+                    throw IphoneUsbException.Protocol("Unsupported Lockdown plist value <${parser.name}>")
+                }
+                parseSupplementalValue(parser, depth)
+                LockdownPlistValue.Supplemental
+            }
             else -> throw IphoneUsbException.Protocol("Unsupported Lockdown plist value <${parser.name}>")
+        }
+    }
+
+    private fun parseSupplementalValue(parser: XmlPullParser, depth: Int) {
+        when (parser.name) {
+            "array" -> {
+                var entries = 0
+                while (parser.nextTag() == XmlPullParser.START_TAG) {
+                    if (++entries > MAXIMUM_DICTIONARY_ENTRIES) {
+                        throw IphoneUsbException.Protocol("Lockdown plist array is too large")
+                    }
+                    parseValue(parser, depth + 1)
+                }
+                if (parser.name != "array") throw IphoneUsbException.Protocol("Invalid Lockdown plist array")
+            }
+            "date" -> {
+                if (!PLIST_DATE.matches(simpleText(parser, "date").trim())) {
+                    throw IphoneUsbException.Protocol("Invalid Lockdown plist date")
+                }
+            }
+            "real" -> {
+                val raw = simpleText(parser, "real").trim()
+                if (raw.toDoubleOrNull() == null && raw.lowercase() !in NON_FINITE_REALS) {
+                    throw IphoneUsbException.Protocol("Invalid Lockdown plist real")
+                }
+            }
         }
     }
 
@@ -250,6 +349,8 @@ class LockdownPlistChannel(
             is LockdownPlistValue.Data -> append("<data>")
                 .append(Base64Compat.encode(value.bytes))
                 .append("</data>")
+            LockdownPlistValue.Supplemental ->
+                throw IphoneUsbException.Protocol("Supplemental Lockdown values are receive-only")
         }
     }
 
@@ -313,6 +414,9 @@ class LockdownPlistChannel(
         const val MAXIMUM_NESTING = 64
         const val MAXIMUM_DICTIONARY_ENTRIES = 1_024
         const val NANOS_PER_MILLISECOND = 1_000_000L
+        val BINARY_MAGIC = "bplist00".toByteArray(Charsets.US_ASCII)
+        val PLIST_DATE = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z")
+        val NON_FINITE_REALS = setOf("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity")
 
         fun putU32(target: ByteArray, offset: Int, value: Long) {
             target[offset] = (value ushr 24).toByte()

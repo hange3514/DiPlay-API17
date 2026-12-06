@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Opt-in environment matching, compatibility reports, and historical APK downloads. */
@@ -49,8 +50,13 @@ final class CompatibilityTools {
     private static final String CONSENT_VERSION = "0.44.19-airplay-raw-failure-beta";
     private static final String PENDING_CARLIFE = "pending_carlife_attachments";
     private static final int MAX_PENDING_CARLIFE = 16;
+    private static final int MAX_USB_MODE_REPORT_EVENTS = 24;
+    private static final int MAX_USB_CAPABILITY_EVENTS = 96;
+    private static final int USB_CAPABILITY_REPORT_BYTES = 22_000;
+    private static final String USB_CAPABILITIES = "USB_CAPABILITIES";
     private static final AtomicBoolean REPORT_RUNNING = new AtomicBoolean();
     private static final int MAX_APK = 20 * 1024 * 1024;
+    private static final Pattern TIMEOUT_WORD = Pattern.compile("\\btimeout\\b");
     private static final Pattern SAFE_TOKEN = Pattern.compile("[A-Za-z0-9_.:/-]{1,48}");
     private static final Pattern SAFE_ALSA_PATH = Pattern.compile("/dev/snd/pcmC[0-9]{1,3}D[0-9]{1,3}c");
     private static final Pattern SAFE_ALSA_SUMMARY = Pattern.compile("[A-Za-z0-9_.,:/;=x\\[\\]()+# -]{1,1200}");
@@ -600,6 +606,9 @@ final class CompatibilityTools {
         CALIBRATION_RESULT(1, 1_000),
         CALIBRATION_SAMPLE(4, 4_000),
         STARTUP(8, 5_000),
+        PROCESS_RECOVERY(4, 4_200),
+        BOOT_BROADCAST(4, 1_800),
+        NEIGHBOR_WARMUP(8, 3_000),
         CALL_RETURN(18, 11_000),
         WINDOW_LIFECYCLE(10, 3_500),
         OEM_WINDOW(8, 4_500),
@@ -641,6 +650,30 @@ final class CompatibilityTools {
         return new java.util.LinkedHashSet<String>(java.util.Arrays.asList(names));
     }
 
+    private static String usbCapabilityConnection(JSONArray source) {
+        String latest = null, latestAuthorized = null;
+        HashSet<String> finished = new HashSet<String>();
+        for (int i = source.length() - 1; i >= 0; i--) {
+            JSONObject row = source.optJSONObject(i);
+            if (row == null) continue;
+            String event = row.optString("event");
+            if (!event.startsWith(USB_CAPABILITIES + " ")) continue;
+            try {
+                JSONObject detail = new JSONObject(event.substring(USB_CAPABILITIES.length() + 1));
+                String connection = detail.optString("connection");
+                if (connection.isEmpty()) continue;
+                if (latest == null) latest = connection;
+                String phase = detail.optString("phase");
+                if ("terminal".equals(phase)) finished.add(connection);
+                if ("authorized".equals(phase)) {
+                    if (finished.contains(connection)) return connection;
+                    if (latestAuthorized == null) latestAuthorized = connection;
+                }
+            } catch (JSONException ignored) {}
+        }
+        return latestAuthorized != null ? latestAuthorized : latest;
+    }
+
     private static FilteredEvents filterEvents(JSONArray source) throws Exception {
         FilteredEvents result = new FilteredEvents();
         ArrayList<EventCandidate> selected = new ArrayList<EventCandidate>();
@@ -656,11 +689,13 @@ final class CompatibilityTools {
         int[] trialCounts = new int[TrialEvidence.values().length];
         int alsaCount = 0, priorityCount = 0;
         int transportCount = 0, networkCount = 0, networkMilestoneCount = 0;
+        int usbModeCount = 0, usbCapabilityCount = 0;
+        String capabilityConnection = usbCapabilityConnection(source);
         int receivedWindows = 0, renderedWindows = 0, usbWindows = 0, videoContexts = 0;
         HashSet<String> selectedIds = new HashSet<String>();
         // Keep the newest evidence so old unsubmitted logs cannot crowd out this test run.
         // Reserve keys and call events separately so a busy session cannot displace either.
-        for (int pass = -1; pass < 4 && selected.size() < runtimeLimit; pass++) {
+        for (int pass = -2; pass < 4 && selected.size() < runtimeLimit; pass++) {
             for (int i = source.length() - 1; i >= 0 && selected.size() < runtimeLimit; i--) {
                 JSONObject row = source.optJSONObject(i); if (row == null) continue;
                 String rowId = row.optString("id", ""); if (rowId.length() == 0 || selectedIds.contains(rowId)) continue;
@@ -696,12 +731,20 @@ final class CompatibilityTools {
                     selectedIds.add(rowId);
                     continue;
                 }
+                boolean usbCapability = USB_CAPABILITIES.equals(type);
+                if (usbCapability) {
+                    if (pass != -2 || detail == null || usbCapabilityCount >= MAX_USB_CAPABILITY_EVENTS ||
+                        !detail.optString("connection").equals(capabilityConnection)) continue;
+                } else if (pass == -2) continue;
                 String detailText = detail == null ? "" : detail.optString("detail", "");
                 boolean alsa = "MEDIA".equals(type) && isAlsaDiagnostic(detailText);
                 boolean wheel = CompatibilityEvidence.isWheel(type);
                 boolean call = CompatibilityEvidence.isAudio(type);
                 TrialEvidence trial = trialEvidence(type, detail);
                 if (trial != null && trial.isCalibration() && pass != -1) continue;
+                boolean usbMode = "USB_MODE".equals(type);
+                if (usbMode && (usbModeCount >= MAX_USB_MODE_REPORT_EVENTS ||
+                        detailText.contains("result=incomplete"))) continue;
                 boolean priority = isHighValueDiagnostic(type);
                 boolean transport = isTransportDiagnostic(type);
                 boolean network = CompatibilityReportPolicy.isNetworkStackEvent(type);
@@ -715,7 +758,7 @@ final class CompatibilityTools {
                     windows >= MAX_VIDEO_WINDOWS_PER_STAGE)) continue;
                 if (pass == -1 && !(wheel && wheelCount < 28 || call && callCount < 32 ||
                         trial != null && trialCounts[trial.ordinal()] < trial.events) ||
-                    pass == 0 && videoEvent == null && !videoContext && !((alsa && alsaCount < 40) || (networkMilestone && networkMilestoneCount < 32) || airplayFailure) ||
+                    pass == 0 && videoEvent == null && !videoContext && !usbMode && !((alsa && alsaCount < 40) || (networkMilestone && networkMilestoneCount < 32) || airplayFailure) ||
                     pass == 1 && (alsa || !priority || transport || priorityCount >= 100) ||
                     pass == 2 && (alsa || !transport || transportCount >= 60 || (network && networkCount >= 36)) ||
                     pass == 3 && (alsa || priority)) continue;
@@ -752,6 +795,9 @@ final class CompatibilityTools {
                     String summary = diagnosticSummary(type, detailText);
                     if (!code.isEmpty()) safe.put("diagnosticCode", code);
                     if (!summary.isEmpty() && !safe.has("diagnosticSummary")) safe.put("diagnosticSummary", summary);
+                    if (CompatibilityReportPolicy.isNeighborWarmup(type, detailText)) {
+                        safe.put("eventType", CompatibilityReportPolicy.NEIGHBOR_WARMUP_EVENT);
+                    }
                     CompatibilityEvidence.addRuntimeContext(type, detail, safe);
                     if (videoEvent != null) {
                         appendVideoWindow(safe, videoEvent, detailText);
@@ -783,6 +829,8 @@ final class CompatibilityTools {
                 }
                 selectedIds.add(rowId);
                 selected.add(new EventCandidate(time, safeEvent, new JSONObject().put("id", rowId), network, networkMilestone));
+                if (usbCapability) usbCapabilityCount++;
+                if (usbMode) usbModeCount++;
                 if (wheel) wheelCount++;
                 if (call) callCount++;
                 if (trial != null) trialCounts[trial.ordinal()]++;
@@ -798,6 +846,14 @@ final class CompatibilityTools {
         int[] trialBytes = new int[TrialEvidence.values().length];
         for (TrialEvidence trial : TrialEvidence.values()) trialBytes[trial.ordinal()] = trial.bytes;
         java.util.Arrays.fill(trialCounts, 0);
+        int usbCapabilityBytes = USB_CAPABILITY_REPORT_BYTES;
+        for (int i = selected.size() - 1; i >= 0; i--) {
+            EventCandidate item = selected.get(i);
+            if (!USB_CAPABILITIES.equals(item.event.optString("type"))) continue;
+            int size = item.event.toString().getBytes("UTF-8").length + 8;
+            if (size > usbCapabilityBytes) continue;
+            bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; usbCapabilityBytes -= size;
+        }
         // A calibration result and its per-FPS samples are a deliberate test, not periodic windows.
         for (int i = selected.size() - 1; i >= 0; i--) {
             EventCandidate item = selected.get(i);
@@ -808,6 +864,14 @@ final class CompatibilityTools {
             bounded.add(item); boundedIds.add(item.id); remainingBytes -= size;
             trialBytes[trial.ordinal()] -= size;
             trialCounts[trial.ordinal()]++;
+        }
+        int usbModeBytes = 3_500;
+        for (int i = selected.size() - 1; i >= 0; i--) {
+            EventCandidate item = selected.get(i);
+            if (!"USB_MODE".equals(item.event.optString("type"))) continue;
+            int size = item.event.toString().getBytes("UTF-8").length + 8;
+            if (size > remainingBytes || size > usbModeBytes) continue;
+            bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; usbModeBytes -= size;
         }
         // Keep the newest negotiation and decoder format with the video timing windows.
         HashSet<String> videoMetadataTypes = new HashSet<String>();
@@ -892,7 +956,7 @@ final class CompatibilityTools {
             bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; pairingEvents--;
         }
         // Reserve the small number of stack lifecycle anchors, then a bounded recent counter window.
-        for (EventCandidate item : selected) if (item.networkMilestone) {
+        for (EventCandidate item : selected) if (item.networkMilestone && !boundedIds.contains(item.id)) {
             int size = item.event.toString().getBytes("UTF-8").length + 8;
             if (size <= remainingBytes) { bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; }
         }
@@ -908,7 +972,8 @@ final class CompatibilityTools {
             bounded.add(item); boundedIds.add(item.id); remainingBytes -= size; videoBudgetBytes -= size;
         }
         for (int i = selected.size() - 1; i >= 0; i--) {
-            EventCandidate item = selected.get(i); if (!item.network || item.networkMilestone) continue;
+            EventCandidate item = selected.get(i);
+            if (boundedIds.contains(item.id) || !item.network || item.networkMilestone) continue;
             int size = item.event.toString().getBytes("UTF-8").length + 8;
             if (size > networkBudgetBytes || size > remainingBytes) continue;
             bounded.add(item); boundedIds.add(item.id); networkBudgetBytes -= size; remainingBytes -= size;
@@ -951,6 +1016,11 @@ final class CompatibilityTools {
         if (VIDEO_CALIBRATION_RESULT.equals(type)) return TrialEvidence.CALIBRATION_RESULT;
         if (VIDEO_CALIBRATION_SAMPLE.equals(type)) return TrialEvidence.CALIBRATION_SAMPLE;
         if ("PROJECTION_STARTUP_TRACE".equals(type) || "PROJECTION_FEEDBACK_MARK".equals(type)) return TrialEvidence.STARTUP;
+        if ("PROCESS_RECOVERY".equals(type)) return TrialEvidence.PROCESS_RECOVERY;
+        if ("AUTO_BOOT".equals(type)) return TrialEvidence.BOOT_BROADCAST;
+        if (data != null && "USERLAND_NETWORK".equals(type) &&
+            (CompatibilityReportPolicy.NEIGHBOR_WARMUP_EVENT.equals(data.optString("eventType")) ||
+             CompatibilityReportPolicy.isNeighborWarmup(type, data.optString("detail")))) return TrialEvidence.NEIGHBOR_WARMUP;
         if ("CALL_MEDIA_RETURN".equals(type) || "CALL_STATE_PHASE".equals(type)) return TrialEvidence.CALL_RETURN;
         if ("PROJECTION_UI".equals(type)) return TrialEvidence.WINDOW_LIFECYCLE;
         if ("PROJECTION_OEM_WINDOW".equals(type)) return TrialEvidence.OEM_WINDOW;
@@ -1112,7 +1182,7 @@ final class CompatibilityTools {
     private static boolean isTransportDiagnostic(String type) {
         return "CONNECT_SUMMARY".equals(type) || "CONNECT_TIMING".equals(type) ||
             "START_SESSION_RECOVERY".equals(type) || "USB".equals(type) ||
-            "USB_NATIVE".equals(type) || "NCM".equals(type) || "MUX".equals(type) || "USB_TAKEOVER".equals(type) ||
+            "USB_NATIVE".equals(type) || "USB_MODE".equals(type) || "NCM".equals(type) || "MUX".equals(type) || "USB_TAKEOVER".equals(type) ||
             "USB_PERMISSION".equals(type) || "PAIRING".equals(type) || "PAIRING_RETRY".equals(type) ||
             "REENUMERATION".equals(type) || "WAIT_USB".equals(type) || "PHONE_START".equals(type) ||
             "AIRPLAY".equals(type) ||
@@ -1124,9 +1194,10 @@ final class CompatibilityTools {
         if (text == null || text.length() == 0 || !(isHighValueDiagnostic(type) || isTransportDiagnostic(type))) return "";
         String value = text.toLowerCase(Locale.US);
         if (value.contains("errno=")) return "errno";
-        if (value.contains("timed out") || value.contains("timeout")) return "timeout";
+        if (value.contains("timed out") || TIMEOUT_WORD.matcher(value).find()) return "timeout";
         if (value.contains("reset by the peer") || value.contains("peer reset")) return "peer_reset";
-        if (value.contains("permission") || value.contains("denied")) return "permission_denied";
+        if (value.contains("result=denied") || value.contains("permission denied") ||
+            value.contains("permission was denied") || value.contains("permission has not been granted")) return "permission_denied";
         if (value.contains("could not claim") || value.contains("claim failed")) return "interface_claim_failed";
         if (value.contains("not found") || value.contains("missing") || value.contains("no free")) return "component_missing";
         if (value.contains("invalid") || value.contains("protocol")) return "protocol_error";
@@ -1139,10 +1210,12 @@ final class CompatibilityTools {
         if (text == null || text.length() == 0 || "USB_NETWORK".equals(type) || !(isHighValueDiagnostic(type) || isTransportDiagnostic(type))) return "";
         java.util.regex.Matcher matcher = Pattern.compile("([A-Za-z][A-Za-z0-9_]*)=([^\\s;]+)").matcher(text);
         Set<String> allowed = set("role", "kind", "codec", "duplexSpeech", "targetMs", "bufferedMs", "trackQueuedFrames", "errno", "result", "attempt", "attempts", "completed", "next", "durationMs", "elapsedMs", "waitedMs", "timeoutMs", "readTimeouts", "readErrors", "descriptor", "wiredAvailable", "usbTransport", "receivedBytes", "submitted", "polls", "cancelled", "actualBytes", "urbStatus", "inbound", "linkUp", "carrier", "connected", "interface", "configuration", "target", "expected", "observed", "length", "declaredLength", "bufferedBytes", "lastUsbReadBytes", "optionalReplyPadding", "previousProtocol", "previousLength", "nextProtocol", "nextLength", "version", "stage", "phase", "profile", "outcome", "sequence", "expectedSequence", "receivedSequence", "stream", "mode", "state", "route", "method", "errorType", "frameClass", "frameMethod", "contentBytes", "payloadBytes", "transferBytes", "frameBytes", "protocol", "etherType", "ipVersion", "ipProtocol", "tcpSourcePort", "tcpDestinationPort", "tcpFlags", "baseline", "listenerPort", "tcpSynToPort", "startFlushedAgoMs", "firstNcmBulkOutAcceptedAgoMs", "ncmNetworkReadyAgoMs", "tcpSynBaseline", "tcpSynCurrent", "lastTcpSynAgeMs", "lastIpv4TcpSynAgeMs", "lastRxMdnsServiceAgeMs", "lastRxMdnsServiceMask", "lastRxMdnsServiceQueryMask", "lastRxMdnsServiceResponseMask", "tcpSynSinceNcmOpen", "tcpSynSinceStart", "tcpSynAfterStartFlushAndNetworkReady", "ipv4TcpSynSinceStart", "ipv4TcpSynAfterStartFlushAndNetworkReady", "anyTcpSynAfterStartFlushAndNetworkReady", "serviceDiscoverySinceStart", "serviceDiscoveryQuiet", "status", "decision", "focus", "usage", "content", "muted", "active", "musicActive", "phonePresent", "speakerphone", "bluetoothSco", "bluetoothA2dp", "wiredHeadset", "microphoneMuted", "sampleRate", "channels", "volume", "maxVolume", "frames", "writtenBytes", "playbackHeadFrames", "ageMs", "calls", "timeouts", "firstSubmitAgeMs", "nativeWaitMs", "nativeErrorCode", "identityReady", "nativeReady", "nativeStatus", "networkStartDurationMs", "readyBeforeUse", "rxMdns", "rxIpv6Mdns", "rxIpv4Mdns", "mfiReady", "notificationIndex", "expectedControlInterface", "dataInterface", "matchesDataInterface", "payloadLength", "linkWord", "carrierMutation", "notifications", "appleLinkNotifications", "lastCarrierAgeMs", "lastAppleLinkWord", "lastAppleLinkAgeMs", "controlInterface", "skipped", "resyncs", "count");
+        boolean neighborWarmup = CompatibilityReportPolicy.isNeighborWarmup(type, text);
         StringBuilder summary = new StringBuilder();
         while (matcher.find() && summary.length() < 600) {
             String key = matcher.group(1), value = matcher.group(2);
-            if (!allowed.contains(key) || value.length() > 48 || !value.matches("[A-Za-z0-9_.:/+-]+")) continue;
+            boolean warmupField = neighborWarmup && CompatibilityReportPolicy.isNeighborWarmupExtraField(key, value);
+            if ((!allowed.contains(key) && !warmupField) || value.length() > 48 || !value.matches("[A-Za-z0-9_.:/+-]+")) continue;
             if (summary.length() > 0) summary.append(' ');
             summary.append(key).append('=').append(value);
         }

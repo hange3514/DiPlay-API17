@@ -14,6 +14,10 @@ import org.json.JSONObject;
 /** Durable breadcrumbs for process death during a wired CarPlay connection. */
 final class CrashEvidence {
     private static final String PREFS = "diplay_crash_evidence";
+    private static final String CAPTURE_PREFS = "diplay_native_capture";
+    private static final java.util.regex.Pattern NATIVE_FATAL =
+        java.util.regex.Pattern.compile(
+            "(?:^| )signal=(?:4|6|7|8|11) code=-?[0-9]+ address=(?:0x[0-9a-f]+|unknown) pid=([0-9]{1,10})(?: |$)");
     private static final int MAX_NATIVE_CRASH_BYTES = 8192;
     private static final int MAX_NATIVE_CRASH_SUMMARY = 768;
     private static final Object LOCK = new Object();
@@ -25,6 +29,8 @@ final class CrashEvidence {
     private static volatile boolean currentUsbLinked;
     private static volatile boolean currentVideoReady;
     private static boolean initialized;
+    private static boolean nativeCaptureArmed;
+    private static String kernelBootId = "";
 
     private CrashEvidence() {}
 
@@ -33,22 +39,26 @@ final class CrashEvidence {
             if (initialized) return;
             initialized = true;
             app = context.getApplicationContext();
+            kernelBootId = readKernelBootId();
         }
         installUncaughtHandler();
+        AutoUsbService.clearCrashBlockAfterKernelBoot(app, kernelBootId, SystemClock.elapsedRealtime());
         recoverPreviousProcess();
     }
 
     static void begin(Context context, String connectionId) {
         Context c = application(context);
         if (c == null) return;
-        String id = safe(connectionId, 48, "unknown");
-        long now = SystemClock.elapsedRealtime();
-        currentConnection = id;
-        currentPhase = "service_start";
-        connectionStartedElapsed = now;
-        currentUsbLinked = false;
-        currentVideoReady = false;
-        writeMarker(c, id, "service_start", now, false, false, true);
+        synchronized (LOCK) {
+            String id = safe(connectionId, 48, "unknown");
+            long now = SystemClock.elapsedRealtime();
+            currentConnection = id;
+            currentPhase = "service_start";
+            connectionStartedElapsed = now;
+            currentUsbLinked = false;
+            currentVideoReady = false;
+            writeMarker(c, id, "service_start", now, false, false, true);
+        }
     }
 
     static void updateStage(Context context, String connectionId, String stage,
@@ -66,38 +76,46 @@ final class CrashEvidence {
                                     boolean usbLinked, boolean videoReady, boolean durable) {
         Context c = application(context);
         if (c == null) return;
-        String id = safe(connectionId, 48, "unknown");
-        if (!id.equals(currentConnection)) return;
-        String next = safe(stage, 48, "unknown");
-        currentPhase = next;
-        currentUsbLinked = usbLinked;
-        currentVideoReady = videoReady;
-        writeMarker(c, id, next, connectionStartedElapsed, usbLinked, videoReady, durable);
+        synchronized (LOCK) {
+            String id = safe(connectionId, 48, "unknown");
+            if (!id.equals(currentConnection) || (currentVideoReady && !videoReady)) return;
+            String next = safe(stage, 48, "unknown");
+            currentPhase = next;
+            currentUsbLinked = usbLinked;
+            currentVideoReady = videoReady;
+            writeMarker(c, id, next, connectionStartedElapsed, usbLinked, videoReady, durable);
+        }
     }
 
     static void end(Context context, String connectionId, String stage, long elapsedMs) {
         Context c = application(context);
         if (c == null) return;
-        String id = safe(connectionId, 48, "unknown");
-        if (!id.equals(currentConnection)) return;
-        SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!id.equals(prefs.getString("connection", ""))) return;
-        try {
-            DiagnosticLog.recordImmediately(c, "CONNECTION_CLEAN_EXIT", new JSONObject()
-                .put("phase", safe(stage, 48, "cleanup_complete"))
-                .put("reason", "orderly_shutdown")
-                .put("elapsedMs", Math.max(0L, elapsedMs))
-                .put("usbLinked", currentUsbLinked)
-                .put("videoReady", currentVideoReady));
-            prefs.edit().clear().commit();
+        final boolean usbLinked;
+        final boolean videoReady;
+        synchronized (LOCK) {
+            String id = safe(connectionId, 48, "unknown");
+            if (!id.equals(currentConnection)) return;
+            usbLinked = currentUsbLinked;
+            videoReady = currentVideoReady;
             currentConnection = "";
             currentPhase = "unknown";
             connectionStartedElapsed = 0L;
             currentUsbLinked = false;
             currentVideoReady = false;
-        } catch (Throwable ignored) {
-            // Keep the marker if durable logging failed; the next launch can still report it.
+            try {
+                SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                if (id.equals(prefs.getString("connection", ""))) prefs.edit().clear().commit();
+            } catch (Throwable ignored) {}
         }
+        // Clearing an already-closed connection does not depend on the report disk write.
+        try {
+            DiagnosticLog.recordImmediately(c, "CONNECTION_CLEAN_EXIT", new JSONObject()
+                .put("phase", safe(stage, 48, "cleanup_complete"))
+                .put("reason", "orderly_shutdown")
+                .put("elapsedMs", Math.max(0L, elapsedMs))
+                .put("usbLinked", usbLinked)
+                .put("videoReady", videoReady));
+        } catch (Throwable ignored) {}
     }
 
     private static void writeMarker(Context c, String id, String stage, long startedElapsed,
@@ -110,6 +128,7 @@ final class CrashEvidence {
                 .putInt("processId", Process.myPid())
                 .putLong("startedAt", startedElapsed)
                 .putLong("stageAt", SystemClock.elapsedRealtime())
+                .putString("kernelBootId", kernelBootId)
                 .putBoolean("usbLinked", usbLinked)
                 .putBoolean("videoReady", videoReady);
             if (durable) marker.commit();
@@ -123,56 +142,165 @@ final class CrashEvidence {
         final Context c = app;
         if (c == null) return;
         final SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!prefs.getBoolean("active", false)) return;
-        final long started = prefs.getLong("startedAt", 0L);
-        long now = SystemClock.elapsedRealtime();
-        final long elapsed = started > 0L && now >= started ? now - started : 0L;
-        final String id = safe(prefs.getString("connection", ""), 48, "unknown");
-        final String phase = safe(prefs.getString("phase", "unknown"), 48, "unknown");
-        final int oldPid = prefs.getInt("processId", 0);
-        final boolean usbLinked = prefs.getBoolean("usbLinked", false);
-        final boolean videoReady = prefs.getBoolean("videoReady", false);
-        final File nativeFile = new File(c.getFilesDir(), "native-crash.txt");
-        final long nativeFileLength = nativeFile.isFile() ? nativeFile.length() : 0L;
-        final long nativeFileModified = nativeFile.isFile() ? nativeFile.lastModified() : 0L;
-        final String nativeFailure = readNativeFailure(c);
-        AutoUsbService.blockAfterUnexpectedExit(c);
+        final SharedPreferences capturePrefs = c.getSharedPreferences(CAPTURE_PREFS, Context.MODE_PRIVATE);
+        final boolean savedActive = prefs.getBoolean("active", false);
+        final int savedPid = prefs.getInt("processId", 0);
+        final String savedId = safe(prefs.getString("connection", ""), 48, "unknown");
+        final long savedStartedAt = prefs.getLong("startedAt", 0L);
+        final String savedBoot = prefs.getString("kernelBootId", "");
+
+        final int capturedPid = capturePrefs.getInt("processId", 0);
+        final int slot = capturePrefs.getInt("slot", -1);
+        final long capturedAt = capturePrefs.getLong("armedAt", 0L);
+        final String captureBoot = capturePrefs.getString("kernelBootId", "");
+        final boolean matchingBoot = savedBoot.isEmpty() || captureBoot.isEmpty() || savedBoot.equals(captureBoot);
+        final boolean matchingCapture = capturedPid > 0 && capturedPid == savedPid && matchingBoot;
+        // Snapshot the latest native writer before another component can start its capture.
+        final File ownedFile = capturedPid > 0 && (slot == 0 || slot == 1) ? captureFile(c, slot) : null;
+        final String ownedFailure = ownedFile != null ? readNativeFailure(ownedFile) : "";
+        final boolean capturedFatal = hasNativeFatal(ownedFailure, capturedPid);
+        final boolean newerCapture = captureIsAtLeastAsRecent(savedBoot, savedStartedAt, captureBoot, capturedAt, kernelBootId);
+        final boolean standaloneNative = useStandaloneNative(savedActive, matchingCapture, capturedFatal, newerCapture);
+        final boolean supersededCapture = savedActive && capturedFatal && !matchingCapture && !newerCapture;
+        final boolean active = savedActive && !standaloneNative;
+        final int oldPid = active ? savedPid : capturedPid;
+        final String previousBoot = active ? savedBoot : captureBoot;
+        final boolean ownedCapture = ownedFile != null && (standaloneNative || (active && matchingCapture));
+        final boolean legacyCapture = active && slot < 0;
+        final File nativeFile = ownedCapture ? ownedFile : legacyCapture ? new File(c.getFilesDir(), "native-crash.txt") : null;
+        final String nativeFailure = ownedCapture ? ownedFailure : legacyCapture ? readNativeFailure(nativeFile) : "";
+        final boolean fatal = hasNativeFatal(nativeFailure, oldPid);
+        if (!active && !fatal) return;
+
+        final long started = active ? savedStartedAt : capturedAt;
+        final long now = SystemClock.elapsedRealtime();
+        final long stageAt = active ? prefs.getLong("stageAt", 0L) : capturedAt;
+        final String bootRelation = compareKernelBoot(previousBoot, kernelBootId, stageAt, now);
+        final long elapsed = !"different".equals(bootRelation) && started > 0L && now >= started ? now - started : 0L;
+        final String id = active ? savedId : "native_capture";
+        final String phase = active ? safe(prefs.getString("phase", "unknown"), 48, "unknown") : "native_without_connection";
+        final boolean usbLinked = active && prefs.getBoolean("usbLinked", false);
+        final boolean videoReady = active && prefs.getBoolean("videoReady", false);
+        final boolean paused = shouldPause(bootRelation, active, videoReady, fatal);
+        if (paused) AutoUsbService.blockAfterUnexpectedExit(c, kernelBootId, now);
+
         try {
             RECOVERY_WORKER.execute(new Runnable() {
                 @Override public void run() {
                     try {
+                        String reason = !active ? "native_exit_without_connection"
+                            : paused ? "active_connection_after_process_restart" : "power_cycle_after_projection";
                         JSONObject recovery = new JSONObject()
                             .put("phase", phase)
-                            .put("reason", "active_connection_after_process_restart")
+                            .put("reason", reason)
                             .put("origin", "application_start")
-                            .put("errorType", "UnexpectedProcessExit")
+                            .put("errorType", fatal ? "NativeSignal" : paused ? "UnexpectedProcessExit" : "KernelRestart")
                             .put("attempt", oldPid)
                             .put("state", Process.myPid())
                             .put("elapsedMs", elapsed)
                             .put("usbLinked", usbLinked)
                             .put("videoReady", videoReady)
+                            .put("paused", paused)
                             .put("diagnosticCode", id);
-                        if (!nativeFailure.isEmpty()) recovery.put("diagnosticSummary", nativeFailure);
-                        DiagnosticLog.recordImmediately(c, "PROCESS_RECOVERY", recovery);
-                        if (!nativeFailure.isEmpty() && nativeFile.isFile() &&
-                                nativeFile.length() == nativeFileLength && nativeFile.lastModified() == nativeFileModified) {
-                            nativeFile.delete();
+                        String summary = "kernelBoot=" + bootRelation + " currentUptimeMs=" + now +
+                            " nativeEvidence=" + (ownedCapture ? "owned" : legacyCapture ? "legacy" : "unavailable");
+                        if (!nativeFailure.isEmpty()) {
+                            int tail = Math.min(nativeFailure.length(), 640);
+                            summary += " " + nativeFailure.substring(nativeFailure.length() - tail);
                         }
-                        // A new connection may have started while this recovery was queued.
-                        if (id.equals(prefs.getString("connection", "")) &&
-                                started == prefs.getLong("startedAt", 0L)) prefs.edit().clear().commit();
+                        recovery.put("diagnosticSummary", summary);
+                        DiagnosticLog.recordImmediately(c, "PROCESS_RECOVERY", recovery);
+                        synchronized (LOCK) {
+                            if (savedActive && savedId.equals(prefs.getString("connection", "")) &&
+                                    savedStartedAt == prefs.getLong("startedAt", 0L)) prefs.edit().clear().commit();
+                            // A later writer may already own another slot. Never remove its file.
+                            if (legacyCapture) nativeFile.delete();
+                            if ((ownedCapture || supersededCapture) && ownedFile != null &&
+                                    capturedAt == capturePrefs.getLong("armedAt", 0L) &&
+                                    capturedPid == capturePrefs.getInt("processId", 0) &&
+                                    slot == capturePrefs.getInt("slot", -1)) ownedFile.delete();
+                        }
                     } catch (Throwable ignored) {
-                        // Retain the marker if recovery could not be persisted.
+                        // Retain the capture and marker if recovery could not be persisted.
                     }
                 }
             });
-        } catch (Throwable ignored) {
-            // Retain the marker for a later attempt if recovery could not be persisted.
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean captureIsAtLeastAsRecent(String markerBoot, long markerAt,
+                                           String captureBoot, long captureAt, String currentBoot) {
+        if (!markerBoot.isEmpty() && !captureBoot.isEmpty() && !markerBoot.equals(captureBoot)) {
+            // Monotonic time is comparable only on one boot. Use the current boot when it
+            // identifies one of the records. Otherwise retain the fatal capture conservatively.
+            return !markerBoot.equals(currentBoot);
+        }
+        return captureAt >= markerAt;
+    }
+
+    static boolean useStandaloneNative(boolean savedActive, boolean matchingCapture,
+                                       boolean fatal, boolean newerCapture) {
+        return fatal && (!savedActive || (!matchingCapture && newerCapture));
+    }
+
+    static boolean shouldPause(String bootRelation, boolean active, boolean videoReady, boolean fatal) {
+        return fatal || (active && (!"different".equals(bootRelation) || !videoReady));
+    }
+
+    static boolean hasNativeFatal(String summary, int expectedPid) {
+        if (expectedPid <= 0) return false;
+        java.util.regex.Matcher signal = NATIVE_FATAL.matcher(summary);
+        String pid = Integer.toString(expectedPid);
+        while (signal.find()) if (pid.equals(signal.group(1))) return true;
+        return false;
+    }
+
+    private static File captureFile(Context context, int slot) {
+        return new File(context.getFilesDir(), slot == 0 ? "native-crash-a.txt" : "native-crash-b.txt");
+    }
+
+    static boolean armNativeCapture(Context context) {
+        synchronized (LOCK) {
+            if (!nativeCaptureArmed) {
+                SharedPreferences prefs = context.getSharedPreferences(CAPTURE_PREFS, Context.MODE_PRIVATE);
+                int slot = prefs.getInt("slot", -1) == 0 ? 1 : 0;
+                File file = captureFile(context, slot);
+                nativeCaptureArmed = NativeIpStack.installCrashCapture(file.getAbsolutePath());
+                if (nativeCaptureArmed) {
+                    try {
+                        prefs.edit().putInt("slot", slot).putInt("processId", Process.myPid())
+                            .putLong("armedAt", SystemClock.elapsedRealtime()).putString("kernelBootId", kernelBootId).commit();
+                    } catch (RuntimeException ignored) {
+                        // A failed diagnostic write must not interrupt native startup.
+                    }
+                }
+            }
+            return nativeCaptureArmed;
         }
     }
 
-    private static String readNativeFailure(Context c) {
-        File file = new File(c.getFilesDir(), "native-crash.txt");
+    private static String readKernelBootId() {
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream("/proc/sys/kernel/random/boot_id");
+            byte[] bytes = new byte[48];
+            int count = in.read(bytes);
+            if (count <= 0) return "";
+            String id = new String(bytes, 0, count, "US-ASCII").trim();
+            return id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}") ? id : "";
+        } catch (Exception unavailable) {
+            return "";
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    static String compareKernelBoot(String previous, String current, long previousStageAt, long now) {
+        if (!previous.isEmpty() && !current.isEmpty()) return previous.equals(current) ? "same" : "different";
+        return previousStageAt > now ? "different" : "unknown";
+    }
+
+    private static String readNativeFailure(File file) {
         if (!file.isFile() || file.length() <= 0) return "";
         FileInputStream in = null;
         try {

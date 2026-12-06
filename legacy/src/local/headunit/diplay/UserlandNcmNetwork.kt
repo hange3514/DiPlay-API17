@@ -26,7 +26,6 @@ class UserlandNcmNetwork(
     private val outboundGate = NcmStartupGate()
     private val outboundStartReported = AtomicBoolean(false)
     private val neighborWarmupReported = AtomicBoolean(false)
-    private val neighborWarmupAttempted = AtomicBoolean(false)
     private val neighborWarmupFrames = AtomicLong()
     private val neighborWarmupBytes = AtomicLong()
     private val neighborWarmupAt = AtomicLong()
@@ -287,7 +286,7 @@ class UserlandNcmNetwork(
 
     private fun transmitFrames() {
         val buffer = ByteArray(MAX_FRAME_BYTES)
-        var deferredFrame: ByteArray? = null
+        val startupFrames = NcmStartupTransmitQueue()
         try {
             if (!outboundGate.awaitWarmup()) return
         } catch (interrupted: InterruptedException) {
@@ -297,49 +296,51 @@ class UserlandNcmNetwork(
         }
         while (running.get()) {
             try {
-                val pending = deferredFrame
-                if (pending != null && !outboundGate.isReady()) {
+                val ready = outboundGate.isReady()
+                if (!ready && !startupFrames.canReadForWarmup) {
                     if (!outboundGate.awaitReady()) return
                     continue
                 }
-                val count = if (pending == null) NativeIpStack.nextOutput(handle, buffer, NCM_POLL_MS.toInt()) else pending.size
+                val pending = startupFrames.pollReady(ready)
+                val count = pending?.size ?: startupFrames.readNative(ready, NCM_POLL_MS.toInt(), outboundGate) { timeoutMillis ->
+                    NativeIpStack.nextOutput(handle, buffer, timeoutMillis)
+                }
+                if (!running.get()) return
                 if (count == 0) continue
                 if (count < 0) throw IOException("lwIP output queue failed: ${errnoName(count)}")
-                if (!outboundGate.isReady() && pending == null) {
-                    val ndpKind = StartupUsbWrite.neighborDiscoveryKind(buffer, 0, count)
-                    if (ndpKind != null && neighborWarmupAttempted.compareAndSet(false, true)) {
-                        txDequeued.incrementAndGet()
-                        txUsbAttempts.incrementAndGet()
-                        val warmup = ncm.sendNeighborWarmup(buffer, 0, count)
-                        if (warmup.complete) {
-                            txUsbSucceeded.incrementAndGet()
-                            neighborWarmupFrames.incrementAndGet()
-                            neighborWarmupBytes.addAndGet(count.toLong())
-                        } else {
-                            txUsbNoWrite.incrementAndGet()
-                            // nextOutput() removes this frame from lwIP. Keep the unanswered
-                            // neighbor packet until the normal post-0x4301 send path can retry it.
-                            deferredFrame = buffer.copyOf(count)
+                if (pending == null) {
+                    when (val action = startupFrames.acceptNative(buffer, count, outboundGate.isReady())) {
+                        NcmStartupTransmitQueue.Action.Hold -> continue
+                        is NcmStartupTransmitQueue.Action.Warmup -> {
+                            txDequeued.incrementAndGet()
+                            txUsbAttempts.incrementAndGet()
+                            val warmup = ncm.sendNeighborWarmup(buffer, 0, count)
+                            if (warmup.complete) {
+                                txUsbSucceeded.incrementAndGet()
+                                neighborWarmupFrames.incrementAndGet()
+                                neighborWarmupBytes.addAndGet(count.toLong())
+                            } else {
+                                txUsbNoWrite.incrementAndGet()
+                                // Retain this frame behind the earlier deferred packets.
+                                startupFrames.defer(buffer, count)
+                            }
+                            recordNdpWarmup(
+                                kind = action.kind,
+                                result = if (warmup.complete) "pre_session_sent" else "pre_session_deferred",
+                                usbTransferred = warmup.transferred,
+                                expectedBytes = warmup.expectedBytes,
+                                durationMs = warmup.durationMs,
+                                retained = !warmup.complete,
+                            )
+                            onDiagnostic("userland NDP warmup attempt result=${if (warmup.complete) "sent" else "not_ready"} durationMs=${warmup.durationMs} retained=${!warmup.complete}")
+                            continue
                         }
-                        recordNdpWarmup(
-                            kind = ndpKind,
-                            result = if (warmup.complete) "pre_session_sent" else "pre_session_deferred",
-                            usbTransferred = warmup.transferred,
-                            expectedBytes = warmup.expectedBytes,
-                            durationMs = warmup.durationMs,
-                            retained = !warmup.complete,
-                        )
-                        onDiagnostic("userland NDP warmup attempt result=${if (warmup.complete) "sent" else "not_ready"} durationMs=${warmup.durationMs} retained=${!warmup.complete}")
-                        continue
+                        NcmStartupTransmitQueue.Action.Send -> Unit
                     }
-                    deferredFrame = buffer.copyOf(count)
-                    if (!outboundGate.awaitReady()) return
-                    continue
                 }
-                val frame = pending
                 txDequeued.incrementAndGet()
                 txUsbAttempts.incrementAndGet()
-                val packet = frame ?: buffer
+                val packet = pending ?: buffer
                 var sent = false
                 var writeResult = "exception"
                 var writeError = "none"
@@ -368,25 +369,19 @@ class UserlandNcmNetwork(
                 } else {
                     txUsbNoWrite.incrementAndGet()
                 }
-                val packetOffset = if (frame == null) 0 else 0
-                val ndpKind = StartupUsbWrite.neighborDiscoveryKind(packet, packetOffset, count)
-                if (ndpKind != null && pending == null && !sent) {
-                    // A transient USB timeout must not discard the NDP reply that lets the
-                    // iPhone reach the already-bound AirPlay listener.
-                    deferredFrame = packet.copyOf(count)
-                    recordNdpWarmup(ndpKind, "post_session_deferred", -1, count, 0, true)
-                } else if (pending != null) {
-                    if (ndpKind != null) {
-                        recordNdpWarmup(
-                            ndpKind,
-                            if (sent) "retry_sent" else "retry_deferred",
-                            if (sent) count else -1,
-                            count,
-                            0,
-                            !sent,
-                        )
+                val ndpKind = StartupUsbWrite.neighborDiscoveryKind(packet, 0, count)
+                if (ndpKind != null && (pending != null || !sent)) {
+                    if (!sent) {
+                        // A transient timeout must not discard the next NDP reply or reorder
+                        // it behind the remaining FIFO.
+                        startupFrames.retryFirst(packet, count)
                     }
-                    deferredFrame = if (!sent && ndpKind != null) packet.copyOf(count) else null
+                    val outcome = when {
+                        pending == null -> "post_session_deferred"
+                        sent -> "retry_sent"
+                        else -> "retry_deferred"
+                    }
+                    recordNdpWarmup(ndpKind, outcome, if (sent) count else -1, count, 0, !sent)
                 }
             } catch (failure: Throwable) {
                 if (running.get()) {

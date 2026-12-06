@@ -13,6 +13,9 @@ import org.json.JSONObject;
 /** Idle watcher only enumerates descriptors; USB ownership belongs exclusively to WiredService. */
 public class AutoUsbService extends Service {
  static final String PREFS="auto_connect";
+ private static final String CRASH_BLOCK="blocked_after_process_exit";
+ private static final String CRASH_BLOCK_BOOT="crash_block_kernel_boot";
+ private static final String CRASH_BLOCK_ELAPSED="crash_block_elapsed";
  private static final ExecutorService DIAGNOSTICS=Executors.newSingleThreadExecutor();
  static volatile AutoUsbService live;static long maintenanceUntil;
  final Handler handler=new Handler();final AutoConnectPolicy policy=new AutoConnectPolicy();boolean destroyed;
@@ -21,9 +24,23 @@ public class AutoUsbService extends Service {
  static boolean enabled(Context c){return c.getSharedPreferences(PREFS,0).getBoolean("enabled",true);}
  static boolean autoReconnectEnabled(Context c){return c.getSharedPreferences(PREFS,0).getBoolean("auto_reconnect_enabled",false);}
  static void setAutoReconnectEnabled(Context c,boolean enabled){c.getSharedPreferences(PREFS,0).edit().putBoolean("auto_reconnect_enabled",enabled).commit();if(enabled){clearCrashBlock(c);final AutoUsbService s=live;if(s!=null)onMain(new Runnable(){public void run(){s.policy.manualResume();s.state("auto_reconnect_enabled",s.countAppleDevices(),WiredService.isBusy(),SystemClock.elapsedRealtime(),null);s.schedule(0);}});else start(c);}try{recordDiagnostic(c,"AUTO_USB_STATE",new JSONObject().put("decision",enabled?"auto_reconnect_enabled":"auto_reconnect_disabled").put("paused",blockedAfterCrash(c)));}catch(Exception ignored){}}
- static boolean blockedAfterCrash(Context c){return c.getSharedPreferences(PREFS,0).getBoolean("blocked_after_process_exit",false);}
- static void blockAfterUnexpectedExit(Context c){c.getSharedPreferences(PREFS,0).edit().putBoolean("blocked_after_process_exit",true).commit();}
- static void clearCrashBlock(Context c){c.getSharedPreferences(PREFS,0).edit().remove("blocked_after_process_exit").commit();}
+ static boolean blockedAfterCrash(Context c){return c.getSharedPreferences(PREFS,0).getBoolean(CRASH_BLOCK,false);}
+ static synchronized void blockAfterUnexpectedExit(Context c,String currentBootId,long now){
+  c.getSharedPreferences(PREFS,0).edit().putBoolean(CRASH_BLOCK,true)
+   .putString(CRASH_BLOCK_BOOT,currentBootId).putLong(CRASH_BLOCK_ELAPSED,now).commit();
+ }
+ static synchronized boolean clearCrashBlockAfterKernelBoot(Context c,String currentBootId,long now){
+  SharedPreferences prefs=c.getSharedPreferences(PREFS,0);
+  if(!prefs.getBoolean(CRASH_BLOCK,false))return false;
+  String previousBoot=CrashEvidence.compareKernelBoot(
+   prefs.getString(CRASH_BLOCK_BOOT,""),currentBootId,prefs.getLong(CRASH_BLOCK_ELAPSED,0L),now);
+  if(!"different".equals(previousBoot))return false;
+  return clearCrashBlock(c);
+ }
+ private static synchronized boolean clearCrashBlock(Context c){
+  return c.getSharedPreferences(PREFS,0).edit().remove(CRASH_BLOCK).remove(CRASH_BLOCK_BOOT)
+   .remove(CRASH_BLOCK_ELAPSED).commit();
+ }
  static void start(Context c){if(enabled(c))c.startService(new Intent(c,AutoUsbService.class));}
  static void onMain(final Runnable action){AutoUsbService s=live;if(s==null)return;if(Looper.myLooper()==Looper.getMainLooper())action.run();else s.handler.post(action);}
  static boolean canConnect(Context c){return enabled(c)&&!blockedAfterCrash(c)&&SystemClock.elapsedRealtime()>=maintenanceUntil&&(live==null||!live.policy.isPaused());}
@@ -44,9 +61,32 @@ public class AutoUsbService extends Service {
   }else if(phones.size()==1)s.observedPhone=phones.get(0);
   s.policy.pause();s.state("manual_pause",phones.size(),WiredService.isBusy(),SystemClock.elapsedRealtime(),null);s.log("paused_until_unplug");
  }});}
- static void resume(Context c){resume(c,"manual_resume");}
- static void resume(Context c,final String reason){clearCrashBlock(c);final AutoUsbService s=live;if(s!=null)onMain(new Runnable(){public void run(){s.policy.manualResume();s.state(reason,s.countAppleDevices(),WiredService.isBusy(),SystemClock.elapsedRealtime(),null);s.schedule(0);}});else try{recordDiagnostic(c,"AUTO_USB_STATE",new JSONObject().put("decision",reason).put("paused",false));}catch(Exception ignored){}}
- static void startAtBoot(Context c,String action){boolean wasPaused=blockedAfterCrash(c);boolean allowed=enabled(c);try{if(allowed){resume(c,"boot_resume");start(c);}recordDiagnostic(c,"AUTO_BOOT",new JSONObject().put("stage",Intent.ACTION_BOOT_COMPLETED.equals(action)?"boot_completed":"package_replaced").put("decision",allowed?"watcher_start_requested":"watcher_disabled").put("paused",wasPaused));}catch(Throwable failure){try{recordDiagnostic(c,"AUTO_BOOT",new JSONObject().put("stage",Intent.ACTION_BOOT_COMPLETED.equals(action)?"boot_completed":"package_replaced").put("decision","watcher_start_failed").put("paused",wasPaused).put("errorType",failure.getClass().getSimpleName()));}catch(Exception ignored){}}}
+ static void resume(Context c){
+  clearCrashBlock(c);
+  final AutoUsbService s=live;
+  if(s!=null)onMain(new Runnable(){public void run(){
+   s.policy.manualResume();
+   s.state("manual_resume",s.countAppleDevices(),WiredService.isBusy(),SystemClock.elapsedRealtime(),null);
+   s.schedule(0);
+  }});else try{recordDiagnostic(c,"AUTO_USB_STATE",new JSONObject().put("decision","manual_resume").put("paused",false));}catch(Exception ignored){}
+ }
+ static void startAtBoot(Context c,String action){
+  boolean paused=blockedAfterCrash(c);
+  String stage=Intent.ACTION_BOOT_COMPLETED.equals(action)?"boot_completed":"package_replaced";
+  try{
+   String decision="watcher_disabled";
+   if(enabled(c)){
+    // Some head units deliver BOOT_COMPLETED without replacing the kernel.
+    start(c);
+    decision=paused?"watcher_started_crash_pause_preserved":"watcher_start_requested";
+   }
+   recordDiagnostic(c,"AUTO_BOOT",new JSONObject().put("stage",stage).put("decision",decision)
+    .put("paused",blockedAfterCrash(c)).put("elapsedMs",SystemClock.elapsedRealtime()));
+  }catch(Throwable failure){try{
+   recordDiagnostic(c,"AUTO_BOOT",new JSONObject().put("stage",stage).put("decision","watcher_start_failed")
+    .put("paused",paused).put("errorType",failure.getClass().getSimpleName()));
+  }catch(Exception ignored){}}
+ }
  static void setEnabled(Context c,boolean enabled){c.getSharedPreferences(PREFS,0).edit().putBoolean("enabled",enabled).commit();if(enabled)start(c);else c.stopService(new Intent(c,AutoUsbService.class));}
  static void recordDiagnostic(final Context c,final String name,final JSONObject details){try{final Context app=c.getApplicationContext();DIAGNOSTICS.execute(new Runnable(){public void run(){try{MainActivity.record(app,name,details);}catch(Exception ignored){}}});}catch(RuntimeException ignored){}}
  void log(String text){try{recordDiagnostic(this,"AUTO_USB",new JSONObject().put("detail",text));}catch(Exception ignored){}}
@@ -104,9 +144,9 @@ public class AutoUsbService extends Service {
   long retryIn=policy.retryInMs(now);long retryDeadline=retryIn>0?now+retryIn:-1;
   if(retryDeadline>0&&retryDeadline!=lastRetryDeadline){state("retry_wait",count,busy,now,null);lastRetryDeadline=retryDeadline;}else if(retryDeadline<0)lastRetryDeadline=-1;
   delay=policy.nextPollDelay(now,count>0,occupied);
- }catch(Exception e){state("watcher_scan_error",count,busy,SystemClock.elapsedRealtime(),e.getClass().getSimpleName());log("scan_failed="+e.getClass().getSimpleName());}finally{schedule(delay);}}};
+ }catch(Exception e){absentSince=-1L;policy.usbEnumerationFailed();state("watcher_scan_error",count,busy,SystemClock.elapsedRealtime(),e.getClass().getSimpleName());log("scan_failed="+e.getClass().getSimpleName());}finally{schedule(delay);}}};
  void schedule(long delay){if(!destroyed){handler.removeCallbacks(tick);handler.postDelayed(tick,delay);}}
- public void onCreate(){super.onCreate();VerifiedMfiCache.warm(this);ConnectionPrewarm.warm(this);live=this;if(blockedAfterCrash(this))policy.pause();IntentFilter f=new IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED);f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);f.addAction("local.headunit.diplay.STATUS");registerReceiver(events,f);
+ public void onCreate(){super.onCreate();VerifiedMfiCache.warm(this);boolean paused=blockedAfterCrash(this);if(!paused)ConnectionPrewarm.warm(this);live=this;if(paused)policy.pause();IntentFilter f=new IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED);f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);f.addAction("local.headunit.diplay.STATUS");registerReceiver(events,f);
   PendingIntent open=PendingIntent.getActivity(this,1703,new Intent(this,MainActivity.class),PendingIntent.FLAG_UPDATE_CURRENT);
   startForeground(1703,new Notification.Builder(this).setSmallIcon(android.R.drawable.stat_sys_upload).setContentTitle("DiPlay\u81ea\u52a8\u8fde\u63a5").setContentText(blockedAfterCrash(this)?"\u4e0a\u6b21\u8fde\u63a5\u5f02\u5e38\u9000\u51fa\uff0c\u5df2\u6682\u505c\u81ea\u52a8\u91cd\u8fde":"\u540e\u53f0\u7b49\u5f85iPhone USB\u8fde\u63a5").setContentIntent(open).setOngoing(true).build());state(blockedAfterCrash(this)?"watcher_paused_after_process_exit":"watcher_started",countAppleDevices(),WiredService.isBusy(),SystemClock.elapsedRealtime(),null);log(blockedAfterCrash(this)?"watcher_paused_after_process_exit":"watcher_started");}
  public int onStartCommand(Intent i,int flags,int id){if(!enabled(this)){stopSelf();return START_NOT_STICKY;}schedule(200);return START_STICKY;}

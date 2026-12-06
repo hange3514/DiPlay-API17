@@ -68,6 +68,162 @@ class WiredTrialReportTest {
         assertFalse(summary.contains("tail=1"))
     }
 
+    @Test fun c140aRecoveryBootAndNeighborAttemptsSurviveRepeatedUsbTraffic() {
+        val logs = JSONArray()
+        fun add(type: String, data: JSONObject) {
+            val index = logs.length()
+            logs.put(JSONObject().put("id", "c140a-$index").put("time", 10000L + index)
+                .put("event", "$type $data"))
+        }
+
+        add("PROCESS_RECOVERY", JSONObject().put("phase", "phone_projection_start")
+            .put("diagnosticSummary", "kernelBoot=same currentUptimeMs=179268011 stage=native_netif_ready"))
+        add("AUTO_BOOT", JSONObject().put("stage", "boot_completed").put("paused", true)
+            .put("decision", "watcher_started_crash_pause_preserved"))
+        add("USERLAND_NETWORK", JSONObject().put("detail",
+            "NDP_WARMUP kind=ns result=pre_session_deferred usbTransferred=-110 frameBytes=86 durationMs=120 retained=true elapsedMs=7640"))
+        add("USERLAND_NETWORK", JSONObject().put("detail",
+            "NDP_WARMUP kind=na result=retry_sent usbTransferred=86 frameBytes=86 durationMs=0 retained=false elapsedMs=18670"))
+        add("USERLAND_NETWORK", JSONObject().put("detail",
+            "NDP_WARMUP kind=na result=retry_deferred usbTransferred=invalid frameBytes=86 durationMs=0 retained=invalid elapsedMs=18674"))
+        repeat(200) { index ->
+            add("USBMUX_WRITE_TIMING", JSONObject().put("detail", "result=bulk_transfer_complete durationMs=$index"))
+            add("CONNECT_TIMING", JSONObject().put("detail", "completed=ncm_open durationMs=$index next=userland_ipv6_stack"))
+            add("USERLAND_NETWORK", JSONObject().put("detail", "userland stats ageMs=$index rxUsbFrames=$index"))
+        }
+
+        val all = filter(logs)
+        val events = (0 until all.length()).map { all.getJSONObject(it) }
+        val recovery = events.single { it.getString("type") == "PROCESS_RECOVERY" }.getJSONObject("data")
+        assertEquals("kernelBoot=same currentUptimeMs=179268011 stage=native_netif_ready",
+            recovery.getString("diagnosticSummary"))
+        val boot = events.single { it.getString("type") == "AUTO_BOOT" }.getJSONObject("data")
+        assertEquals("watcher_started_crash_pause_preserved", boot.getString("decision"))
+        assertTrue(boot.getBoolean("paused"))
+        val warmup = events.map { it.getJSONObject("data") }
+            .filter { it.optString("eventType") == "ncm_ndp_warmup" }
+            .map { it.getString("diagnosticSummary") }
+        assertEquals(3, warmup.size)
+        assertTrue(warmup[0].contains("usbTransferred=-110") && warmup[0].contains("retained=true"))
+        assertTrue(warmup[1].contains("usbTransferred=86") && warmup[1].contains("retained=false"))
+        assertTrue(warmup[2].contains("result=retry_deferred"))
+        assertFalse(warmup[2].contains("usbTransferred=") || warmup[2].contains("retained="))
+        val offsets = events.map { it.getLong("offsetMs") }
+        assertEquals(offsets.distinct().sorted(), offsets)
+        assertTrue(events.size <= 197)
+    }
+
+    @Test fun usbModeEvidenceSurvivesBusyTrafficAndDoesNotMislabelSuccessfulOperations() {
+        val logs = JSONArray()
+        fun add(type: String, detail: String) {
+            val index = logs.length()
+            val data = JSONObject().put("detail", detail)
+            logs.put(JSONObject().put("id", "usb-mode-$index").put("time", 10000L + index)
+                .put("event", "$type $data"))
+        }
+
+        add("USB_PERMISSION_WAIT", "sequence=2 phase=usb_permission result=granted elapsedMs=750")
+        add("USB_MODE", "phase=control result=completed actualBytes=0 expected=1 attempt=1 timeoutMs=10000")
+        add("USB_MODE", "phase=descriptor_probe result=new_enumeration configuration=6 wiredAvailable=true elapsedMs=430")
+        repeat(180) { index ->
+            add("CONNECT_TIMING", "completed=ncm_open durationMs=$index next=userland_ipv6_stack")
+            add("USERLAND_NETWORK", "userland stats ageMs=$index rxUsbFrames=$index")
+        }
+
+        val filtered = filter(logs)
+        val rows = (0 until filtered.length()).map { filtered.getJSONObject(it) }
+        val modeRows = rows.filter { it.getString("type") == "USB_MODE" }.map { it.getJSONObject("data") }
+        assertEquals(2, modeRows.size)
+        val control = modeRows.single { it.getString("diagnosticSummary").contains("phase=control") }
+        assertEquals(
+            "phase=control result=completed actualBytes=0 expected=1 attempt=1 timeoutMs=10000",
+            control.getString("diagnosticSummary"),
+        )
+        assertFalse(control.optString("diagnosticCode") == "timeout")
+        val probe = modeRows.single { it.getString("diagnosticSummary").contains("phase=descriptor_probe") }
+        assertEquals(
+            "phase=descriptor_probe result=new_enumeration configuration=6 wiredAvailable=true elapsedMs=430",
+            probe.getString("diagnosticSummary"),
+        )
+        val permission = rows.single { it.getString("type") == "USB_PERMISSION_WAIT" }.getJSONObject("data")
+        assertTrue(permission.getString("diagnosticSummary").contains("result=granted"))
+        assertFalse(permission.optString("diagnosticCode") == "permission_denied")
+    }
+
+    @Test fun usbCapabilitiesKeepTheLatestAuthorizedAttemptUnderReportPressure() {
+        val logs = JSONArray()
+        fun add(type: String, data: JSONObject) {
+            val index = logs.length()
+            logs.put(JSONObject().put("id", "usb-capabilities-$index").put("time", 10000L + index)
+                .put("event", "$type $data"))
+        }
+        fun capability(connection: String, phase: String, summary: String) =
+            add("USB_CAPABILITIES", JSONObject().put("connection", connection)
+                .put("phase", phase).put("diagnosticSummary", summary))
+
+        capability("older", "authorized", "active=1 result=granted")
+        capability("older", "initial_descriptors", "active=1 cfg=1 if=0/0:01.01.00")
+
+        val initial = "active=4 cfg=4 if=2/1:ff.fd.01 ep=81.bulk.512,02.bulk.512"
+        val after = "active=5 cfg=5 if=3/0:02.0d.00 cdc=24.1a union=3/4 ep=88.bulk.512,06.bulk.512"
+        capability("qualified", "authorized", "active=4 result=granted")
+        capability("qualified", "initial_descriptors", initial)
+        capability("qualified", "after_descriptors", after)
+        capability("qualified", "terminal", "result=failed stage=usb_reenumeration origin=usb_mode_switch errorType=IOException")
+
+        repeat(36) { index ->
+            add("USB_MODE", JSONObject().put("detail",
+                "phase=control result=completed actualBytes=1 expected=1 attempt=1 elapsedMs=$index"))
+        }
+        repeat(120) { index ->
+            add("CONNECT_TIMING", JSONObject().put("detail", "completed=ncm_open durationMs=$index next=usbmux_handshake"))
+            add("USERLAND_NETWORK", JSONObject().put("detail", "userland stats ageMs=$index rxUsbFrames=$index"))
+        }
+        capability("host-only", "terminal", "stage=usb_discovery result=no_phone")
+        capability("automatic-retry", "authorized", "appPermission=true")
+        capability("automatic-retry", "initial_descriptors", "partial=1")
+
+        val filtered = filter(logs)
+        val rows = (0 until filtered.length()).map { filtered.getJSONObject(it) }
+        val capabilityData = rows.filter { it.getString("type") == "USB_CAPABILITIES" }
+            .map { it.getJSONObject("data") }
+        assertEquals(listOf("authorized", "initial_descriptors", "after_descriptors", "terminal"),
+            capabilityData.map { it.getString("phase") })
+        assertEquals(listOf("active=4 result=granted", initial, after, "result=failed stage=usb_reenumeration origin=usb_mode_switch errorType=IOException"),
+            capabilityData.map { it.getString("diagnosticSummary") })
+        assertTrue(rows.size <= 197)
+    }
+
+    @Test fun usbCompatibilityReportRetainsEarlyEvidenceAndVerdictAcrossTwoPaths() {
+        val logs = JSONArray()
+        fun capability(phase: String, facts: String) {
+            val index = logs.length()
+            val data = JSONObject().put("connection", "usb-trial").put("phase", phase)
+                .put("diagnosticSummary", facts)
+            logs.put(JSONObject().put("id", "usb-trial-$index").put("time", 10000L + index)
+                .put("event", "USB_CAPABILITIES $data"))
+        }
+        capability("gadget_inventory", "functionFs=unreadable")
+        capability("authorized", "appPermission=true")
+        repeat(12) {
+            capability("initial_descriptors", "offset=${it * 192} bytes=${"ab".repeat(192)}")
+        }
+        repeat(52) {
+            capability("carkit", "step=response result=ok elapsedMs=$it")
+        }
+        capability("compat_verdict", "result=host_mode_unavailable_here mode4=stall_after_trust")
+        capability("terminal", "result=failed stage=carkit_tls")
+
+        val rows = filter(logs)
+        val phases = (0 until rows.length()).map {
+            rows.getJSONObject(it).getJSONObject("data").getString("phase")
+        }
+        assertEquals(68, phases.size)
+        assertEquals("gadget_inventory", phases.first())
+        assertEquals("compat_verdict", phases[phases.lastIndex - 1])
+        assertEquals("terminal", phases.last())
+    }
+
     @Test fun navigationComparisonKeepsMarkersNegotiationAndBurstsUnderReportPressure() {
         val logs = JSONArray()
         fun add(type: String, data: JSONObject) {

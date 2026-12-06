@@ -1,7 +1,7 @@
 package local.headunit.diplay
 
 import android.content.Context
-import java.io.File
+
 
 /** Prepare host identity and the dormant lwIP core while the USB watcher idles. */
 object ConnectionPrewarm {
@@ -27,7 +27,7 @@ object ConnectionPrewarm {
             var libraryLoaded = false
             nativePrewarmStatus = "running"
             try {
-                NativeIpStack.installCrashCapture(File(app.filesDir, "native-crash.txt").absolutePath)
+                CrashEvidence.armNativeCapture(app)
                 libraryLoaded = true
                 NativeIpStack.setCrashStage("native_prewarm_before")
                 NativeIpStack.preload()

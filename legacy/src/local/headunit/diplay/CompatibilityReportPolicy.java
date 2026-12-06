@@ -23,8 +23,19 @@ final class CompatibilityReportPolicy {
         "userland (?:final|stack stopped)(?: " + COUNTERS + ")+)"
     );
     private static final int MAX_NETWORK_DETAIL_CHARS = 1200;
+    static final String NEIGHBOR_WARMUP_EVENT = "ncm_ndp_warmup";
+    private static final Pattern USB_TRANSFER_COUNT = Pattern.compile("-?[0-9]{1,10}");
 
     private CompatibilityReportPolicy() {}
+
+    static boolean isNeighborWarmup(String type, String detail) {
+        return "USERLAND_NETWORK".equals(type) && detail != null && detail.startsWith("NDP_WARMUP ");
+    }
+
+    static boolean isNeighborWarmupExtraField(String key, String value) {
+        if ("usbTransferred".equals(key)) return USB_TRANSFER_COUNT.matcher(value).matches();
+        return "retained".equals(key) && ("true".equals(value) || "false".equals(value));
+    }
 
     static boolean isNetworkStackEvent(String type) {
         return "NETWORK_BACKEND_SELECTED".equals(type) || "NETWORK_BACKEND".equals(type) ||

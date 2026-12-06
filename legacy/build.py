@@ -35,6 +35,12 @@ if __name__=='__main__':
         run([TC/'zig/ziglang/zig.exe','cc','-target','arm-linux-android','-D__ANDROID_API__=17','-U__ANDROID__','-mcpu=cortex_a9','-mfloat-abi=softfp','-O2','-fno-vectorize','-fno-slp-vectorize','-fPIC','-fvisibility=hidden','-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-Wl,--no-undefined','-fno-stack-protector','-fno-unwind-tables','-fno-asynchronous-unwind-tables','-nostdlib','-shared','-I',ROOT/'native','-I',BUILD,'-I',ROOT/'native/userland','-I',lwip/'src/include','-I',lwip/'contrib/ports/unix/port/include','-idirafter',TC/'zig/ziglang/lib/libc/include/generic-musl','-idirafter',TC/'zig/ziglang/lib/libc/include/arm-linux-musl','-idirafter',TC/'zig/ziglang/lib/libc/include/any-linux-any','-Wl,--hash-style=sysv','-Wl,-soname,libdiplayusb.so',ROOT/'native/usb.c',ROOT/'native/startup_usb.c',ROOT/'native/crypto.c',ROOT/'native/monocypher/monocypher.c',ROOT/'native/alsa_probe.c',*lwip_sources,ROOT/'native/userland/lwip_jni.c',TC/'libc-api17-arm.so','-o',native],'native')
     if not native.is_file() or b'Java_local_headunit_diplay_NativeIpStack_create' not in native.read_bytes():
         raise SystemExit('Refusing to package native library without this branch\'s lwIP JNI entry point')
+    native_payload=native.read_bytes()
+    if any(symbol not in native_payload for symbol in (
+        b'Java_local_headunit_diplay_NativeUsb_requestCarPlayMode',
+        b'Java_local_headunit_diplay_NativeUsb_readIphoneModeStatus',
+    )):
+        raise SystemExit('Refusing to package native library without CarPlay USB mode control and status')
     compile_kotlin(sorted((ROOT/'src').rglob('*.kt'))+sorted((ROOT/'src').rglob('*.java')),BUILD/'core.jar')
     classes=BUILD/'java'
     assert classes.resolve()==(ROOT/'build/java').resolve()

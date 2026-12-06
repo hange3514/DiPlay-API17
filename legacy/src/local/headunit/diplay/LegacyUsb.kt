@@ -54,23 +54,28 @@ class LegacyConfiguration(val descriptor:ConfigurationDescriptor) {
 }
 /** Each native transfer is bounded; cancellation must also stop the remaining queries. */
 internal object UsbDescriptorReader {
- fun read(transfer:(Int,ByteArray)->Int):List<ConfigurationDescriptor> {
+ fun read(transfer:(Int,ByteArray)->Int):List<ConfigurationDescriptor> = read(transfer,null)
+
+ fun read(transfer:(Int,ByteArray)->Int, observe:((Int,ByteArray)->Unit)?):List<ConfigurationDescriptor> {
   fun query(value:Int,bytes:ByteArray){
    if(Thread.currentThread().isInterrupted)throw InterruptedException("USB descriptor read cancelled")
    val count=transfer(value,bytes)
    if(Thread.currentThread().isInterrupted)throw InterruptedException("USB descriptor read cancelled")
    check(count==bytes.size){"Incomplete USB descriptor read"}
   }
-  val header=ByteArray(18);query(0x100,header)
+  val header=ByteArray(18);query(0x100,header);observe?.invoke(0x100,header)
   val count=header[17].toInt() and 255;require(count in 1..16)
   return (0 until count).map { index ->
    val h=ByteArray(9);query(0x200 or index,h)
    val length=(h[2].toInt() and 255) or ((h[3].toInt() and 255) shl 8);require(length in 9..16384)
    val raw=ByteArray(length);query(0x200 or index,raw)
+   observe?.invoke(0x200 or index,raw)
    DescriptorParser.parse(raw)
   }
  }
 }
+internal class UsbDescriptorProbeIncomplete : IOException()
+
 object LegacyUsb {
  private var deviceName=""
  private var cached:List<LegacyConfiguration> = emptyList()
@@ -91,9 +96,16 @@ object LegacyUsb {
  }
  fun currentConfiguration(c:UsbDeviceConnection):Int {val b=ByteArray(1);return if(c.controlTransfer(0x80,8,0,0,b,1,1500)==1)b[0].toInt() and 255 else -5}
  fun driver(c:UsbDeviceConnection,id:Int):UsbDriver {val out=ByteArray(256);val rc=NativeUsb.driver(c.fileDescriptor,id,out);return if(rc==0)UsbDriver(String(out,Charsets.US_ASCII).substringBefore('\u0000'))else UsbDriver(error=rc)}
- @Synchronized fun read(device:UsbDevice,connection:UsbDeviceConnection):List<LegacyConfiguration> {
+ @Synchronized fun read(device:UsbDevice,connection:UsbDeviceConnection,deadlineMs:Long?=null,
+                        observe:((Int,ByteArray)->Unit)?=null):List<LegacyConfiguration> {
   require(device.vendorId==0x05ac) { "Only the selected Apple device is supported" }
-  val result=UsbDescriptorReader.read {value,bytes->connection.controlTransfer(0x80,6,value,0,bytes,bytes.size,1500)}.map(::LegacyConfiguration)
+  val result=UsbDescriptorReader.read({ value,bytes ->
+   val remaining=deadlineMs?.minus(android.os.SystemClock.elapsedRealtime())?:1500L
+   if(remaining<=0L)throw UsbDescriptorProbeIncomplete()
+   val transferred=connection.controlTransfer(0x80,6,value,0,bytes,bytes.size,minOf(remaining,1500L).toInt())
+   if(deadlineMs!=null&&transferred!=bytes.size)throw UsbDescriptorProbeIncomplete()
+   transferred
+  },observe).map(::LegacyConfiguration)
   if(Thread.currentThread().isInterrupted)throw InterruptedException("USB descriptor read cancelled")
   deviceName=device.deviceName;cached=result;return result
  }

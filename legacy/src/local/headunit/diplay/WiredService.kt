@@ -26,7 +26,6 @@ import org.json.*
 class WiredService:Service() {
  override fun onBind(intent:Intent?):IBinder?=null
  companion object {
-  private const val REENUMERATION_WAIT_MS=10000L
   private const val SAME_ENUMERATION_PROBE_MS=250L
   private const val AIRPLAY_CONTROL_PORT=7000
   const val EXTRA_BENCHMARK_FPS="benchmark_fps"
@@ -271,6 +270,8 @@ class WiredService:Service() {
  @Volatile private var usbLinked=false
  @Volatile private var usbPermissionPending=false
  @Volatile private var selectedUsbDevice:UsbDevice?=null
+ @Volatile private var usbCapabilityEvidence:UsbCapabilityEvidence?=null
+ private var trustedModeStallVerified=false
  @Volatile private var usbReenumerationExpected=false
  private var wheelControl:WheelControl?=null
  private var audioObserver:OemAudioObserver?=null
@@ -278,6 +279,7 @@ class WiredService:Service() {
  private lateinit var usb:UsbManager
  private lateinit var host:IphoneUsbHost
  private val handles=CopyOnWriteArrayList<Closeable>()
+ private val usbReprobeReleaseLock=Any()
  private val resourceNames=IdentityHashMap<Closeable,String>()
  @Volatile private var userlandNetwork:UserlandNcmNetwork?=null
  @Volatile private var session:AirPlaySession?=null
@@ -374,6 +376,10 @@ class WiredService:Service() {
   val metric=when {stage=="MEDIA"&&(text.startsWith("video_progress ")||text.startsWith("audio_progress ")||text.startsWith("audio_checkpoint "))->(if(text.startsWith("audio_checkpoint "))"audio_progress" else text.substringBefore(' '))+if(text.startsWith("audio_progress ")||text.startsWith("audio_checkpoint ")) ":"+text.substringAfter("role=").substringBefore(' ') else "";stage=="AIRPLAY"&&text.startsWith("audio_modes ")->"audio_modes";stage=="MEDIA"&&text.startsWith("microphone_")->"microphone";stage=="AIRPLAY"&&text.startsWith("Receive:")->text.substringBefore(" packets=").take(80);else->null}
   val videoWindow=(stage=="MEDIA"&&text.startsWith("video_progress eventType=video_render_window "))||
    (stage=="AIRPLAY"&&text.startsWith("Receive: video eventType=video_rx_window "))
+  if(stage=="USB_MODE"&&(text.startsWith("phase=control ")||text.startsWith("phase=mode_status ")||
+      text.startsWith("phase=reenumeration ")||text.startsWith("phase=descriptor_probe result=verified_ncm"))){
+   usbCapabilityEvidence?.record("mode_result",text.replace("phase=","step="))
+  }
   val detail=if(videoWindow)"$text requestedFps=$selectedFps" else text
   if(metric!=null&&(latestPerformance.containsKey(metric)||latestPerformance.size<12))latestPerformance[metric]="ageMs=${SystemClock.elapsedRealtime()-bornAt} "+detail.take(1200)
   val eventType=when{
@@ -422,7 +428,10 @@ class WiredService:Service() {
     markProjectionStartup("firstVideoBufferMs",bufferAtNanos)
    startup.firstFrame(SystemClock.elapsedRealtime())
   }
-   if(!closed)note("VIDEO_READY","已收到并解码CarPlay画面；按返回键显示控制面板")
+   if(!closed){
+    usbCapabilityEvidence?.record("terminal","result=first_video stage=video_ready")
+    note("VIDEO_READY","已收到并解码CarPlay画面；按返回键显示控制面板")
+   }
   refreshMediaButtonOwner()
   CrashEvidence.markVideoReady(this,connectionId,usbLinked)
   reportStartup("first_frame")
@@ -430,7 +439,7 @@ class WiredService:Service() {
  }
  private fun safeDiagnosticType(t:Throwable):String { val value=t.javaClass.simpleName.replace(Regex("[^A-Za-z0-9_]"),"").take(48);return value.ifEmpty{"Throwable"} }
  private fun recordFailure(e:Throwable,origin:String){try{var root=e;var count=0;while(root.cause!=null&&root.cause!==root&&count++<8)root=root.cause!!;MainActivity.record(this,"CONNECTION_FAILURE",JSONObject().put("origin",origin).put("phase",activeDiagnosticStage).put("errorType",safeDiagnosticType(e)).put("causeType",safeDiagnosticType(root)).put("elapsedMs",SystemClock.elapsedRealtime()-bornAt).put("videoReady",videoReady).put("usbLinked",usbLinked).put("sessionCount",sessions.size).put("activeSession",session!=null).put("userlandNetworkOpen",userlandNetwork!=null).put("networkBackend","lwip_userland_ncm"))}catch(_:Throwable){}}
- private fun fail(e:Throwable,origin:String="connect_worker"){if(!closed&&failed.compareAndSet(false,true)){recordFailure(e,origin);var cause:Throwable?=e;val chain=ArrayList<String>();while(cause!=null&&chain.size<4){chain.add(cause.javaClass.simpleName+": "+(cause.message?:"connection failed").take(160));cause=cause.cause};note("FAILED",chain.joinToString(" → "),origin);shutdown()}}
+ private fun fail(e:Throwable,origin:String="connect_worker"){if(!closed&&failed.compareAndSet(false,true)){val failureOrigin=if(origin=="connect_worker"&&activeDiagnosticStage=="usb_reenumeration")"usb_mode_switch" else origin;recordFailure(e,failureOrigin);usbCapabilityEvidence?.record("terminal","result=failed stage=$activeDiagnosticStage origin=$failureOrigin errorType=${safeDiagnosticType(e)}");var cause:Throwable?=e;val chain=ArrayList<String>();while(cause!=null&&chain.size<4){chain.add(cause.javaClass.simpleName+": "+(cause.message?:"connection failed").take(160));cause=cause.cause};note("FAILED",chain.joinToString(" → "),failureOrigin);shutdown()}}
  override fun onCreate(){
   super.onCreate();CallVolumeOptions.load(this);live=this;audioObserver=OemAudioObserver(this);wheelControl=WheelControl(this,object:WheelControl.Sink {
    override fun session():Any?=this@WiredService.session?.takeIf{!closed&&videoReady&&!it.isClosed}
@@ -580,7 +589,9 @@ class WiredService:Service() {
   val notification=Notification.Builder(this).setSmallIcon(android.R.drawable.stat_sys_upload).setContentTitle("DiPlay CarPlay").setContentText("正在连接，可在应用内停止").build();startForeground(1702,notification)
   try{work.execute{synchronized(resourceLock){if(closed)return@execute;connectingWorkers.incrementAndGet()};try{connect()}catch(e:Throwable){fail(e,"connect_worker")}finally{connectingWorkers.decrementAndGet()}}}catch(e:Throwable){fail(e)};return START_NOT_STICKY
  }
- private fun check(){if(closed)throw InterruptedException("Connection cancelled")}
+ private fun check(){
+  if(closed)throw InterruptedException("Connection cancelled")
+ }
  private fun own(c:Closeable,name:String=c.javaClass.simpleName){synchronized(resourceLock){if(!closed){handles.add(c);resourceNames[c]=name;return}};c.close();throw InterruptedException("Connection cancelled")}
  private fun selectPhone():UsbDevice {
   val startedAt=SystemClock.elapsedRealtime();val until=startedAt+15000;var waiting=false
@@ -650,8 +661,10 @@ class WiredService:Service() {
  private var previousPhase="start"
  @Volatile private var activeDiagnosticStage="service_start"
  @Synchronized private fun phase(name:String){val now=SystemClock.elapsedRealtime();activeDiagnosticStage=name;CrashEvidence.updateStage(this,connectionId,name,usbLinked,videoReady);startup.advance(name,now);log("CONNECT_TIMING","completed=$previousPhase durationMs=${now-phaseAt} next=$name");phaseAt=now;previousPhase=name}
- private fun readCarPlayConfiguration(d:UsbDevice,expectedPeerKey:String?):Pair<UsbDevice,LegacyConfiguration?>? {
-  val authorized=authorize(d)
+ private fun readCarPlayConfiguration(
+  d:UsbDevice,expectedPeerKey:String?,observationDeadline:Long?=null
+ ):Pair<UsbDevice,LegacyConfiguration?>? {
+  val authorized=if(observationDeadline==null)authorize(d) else d.takeIf(usb::hasPermission)?:return null
   val c=usb.openDevice(authorized)?:return null
   return try {
    val peerKey=expectedPeerKey?.let{runCatching{WiredPairingPolicy.usbKey(LegacyUsb.boundedSerial(c))}.getOrNull()}
@@ -659,30 +672,53 @@ class WiredService:Service() {
     log("USB_MODE","transition candidate belongs to a different iPhone")
     throw IOException("iPhone changed during CarPlay USB-mode transition")
    }
-   LegacyUsb.read(authorized,c)
+   val configs=try {
+    LegacyUsb.read(authorized,c,observationDeadline,
+        usbCapabilityEvidence?.descriptors("after_descriptors",usbEnumeration(authorized)))
+   } catch(_:UsbDescriptorProbeIncomplete) {
+    log("USB_MODE","phase=descriptor_probe result=incomplete")
+    return null
+   }
    val previous=selectedUsbDevice
    selectedUsbDevice=authorized
    if(previous!=null&&!UsbAttachActivity.sameDevice(previous,authorized)){
+    runCatching{usbCapabilityEvidence?.deviceSnapshot("replacement",authorized,true)}
     AutoUsbService.adoptUsbEnumeration(previous,authorized)
    }
+   reportUsbModeDescriptors("mode_descriptors",configs)
    Pair(authorized,IphoneCarPlayConfiguration.find(authorized))
   }finally{c.close()}
  }
+ private fun usbEnumeration(device:UsbDevice):String =
+  device.deviceName.substringAfter("/dev/bus/usb/","unknown").replace('/','.')
+
+ private fun reportUsbModeDescriptors(stage:String,configs:List<LegacyConfiguration>) {
+  for(config in configs){
+   log("USB_MODE","phase=$stage configuration=${config.id} descriptor=${IphoneCarPlayConfiguration.modeDescriptor(config)}")
+  }
+ }
+
  private fun transitionCandidate(current:UsbDevice):UsbDevice? {
   val devices=host.discover()
   return devices.firstOrNull{UsbAttachActivity.sameDevice(current,it)}?:devices.singleOrNull()
  }
 
- private fun selectCarPlayConfiguration(initial:UsbDevice,expectedPeerKey:String?):Pair<UsbDevice,LegacyConfiguration> {
+ private fun selectCarPlayConfiguration(
+  initial:UsbDevice,expectedPeerKey:String?,afterTrust:Boolean=false
+ ):Pair<UsbDevice,LegacyConfiguration> {
   var phone=initial
   var config=IphoneCarPlayConfiguration.find(phone)
   val sessionAlreadyStarted=WiredSessionMemory.startedOn(phone.deviceName)
+  val allowLegacyNcm=UsbCapabilityEvidence.enabled()
+  var requestedMode=WiredUsbMode.CARPLAY
   var transitionsTried=0
-  val maxTransitions=2
+  var carPlayModeStalled=false
+  val maxTransitions=if(afterTrust)1 else 2
   while(true) {
+   check()
    val carPlayMode=config?.let { IphoneCarPlayConfiguration.isCarPlayMode(it) }==true
    val action=WiredConfigurationAction.choose(config!=null,carPlayMode,transitionsTried,maxTransitions,sessionAlreadyStarted)
-   log("USB_MODE","device=${phone.deviceName} config=${config?.id?:"none"} appleEthernet=$carPlayMode transitionCount=$transitionsTried previousSession=$sessionAlreadyStarted action=${action.diagnostic}")
+   log("USB_MODE","phase=configuration result=${action.diagnostic} configuration=${config?.id?:"none"} wiredAvailable=$carPlayMode attempt=$transitionsTried")
    when(action) {
     WiredConfigurationAction.USE -> return Pair(phone,config!!)
     WiredConfigurationAction.USE_WITHOUT_APPLE_ETHERNET -> {
@@ -698,18 +734,42 @@ class WiredService:Service() {
        note("REENUMERATION","\u6b63\u5728\u8bf7\u6c42iPhone\u5207\u6362CarPlay USB\u6a21\u5f0f")
        val transitionStarted=SystemClock.elapsedRealtime()
        var transition:IphoneUsbHost.TransitionResult?=null
-       host.requestCarPlayReenumerationAsync(phone,Executor{it.run()}){transition=it}
+       host.requestCarPlayReenumerationAsync(phone,requestedMode,allowLegacyNcm&&transitionsTried==1,
+           Executor{it.run()}){transition=it}
        val outcome=transition?:throw IOException("CarPlay USB-mode request returned no result")
-       if(outcome is IphoneUsbHost.TransitionResult.Failed) {
-        val canFallback=WiredConfigurationAction.fallbackAfterRejection(config!=null,carPlayMode,sessionAlreadyStarted)
-        log("USB_MODE","transition rejected elapsedMs=${SystemClock.elapsedRealtime()-transitionStarted} fallback=$canFallback error=${outcome.error.message?.take(240)}")
-        if(canFallback)return Pair(phone,config!!)
-        throw outcome.error
+       val canFallback=WiredConfigurationAction.fallbackAfterRejection(config!=null,carPlayMode,sessionAlreadyStarted)
+       val controlResult=when(outcome){
+        is IphoneUsbHost.TransitionResult.ControlCompleted->{
+         outcome.probe?.let{probe->
+          val status=probe.response?:"unavailable"
+          val size=if(probe.result<0)"errno=${-probe.result}" else "actualBytes=${probe.result}"
+          val version=probe.deviceRelease?.let{Integer.toHexString(it)}?:"unknown"
+          log("USB_MODE","phase=mode_status status=$status $size version=usb-$version")
+         }
+         outcome.result
+        }
+        is IphoneUsbHost.TransitionResult.Failed->{
+         log("USB_MODE","phase=control result=not_sent mode=${requestedMode.index} errorType=${safeDiagnosticType(outcome.error)} attempt=$transitionsTried")
+         if(afterTrust)usbCapabilityEvidence?.record("trusted_mode","result=not_sent errorType=${safeDiagnosticType(outcome.error)}")
+         if(canFallback)return Pair(phone,config!!)
+         throw outcome.error
+        }
        }
-       log("USB_MODE","transition requested elapsedMs=${SystemClock.elapsedRealtime()-transitionStarted} waitLimitMs=$REENUMERATION_WAIT_MS")
+       // Even a STALL can race with new descriptors. The targeted trial must observe the port.
+       val waitLimitMs=WiredUsbModeRecovery.observationMillis(controlResult,canFallback&&!allowLegacyNcm)
+       val uncertain=controlResult!=1
+       val transfer=if(controlResult<0)"errno=${-controlResult}" else "actualBytes=$controlResult"
+       if(requestedMode==WiredUsbMode.CARPLAY)carPlayModeStalled=controlResult==WiredHostCompatibility.USB_STALL
+       log("USB_MODE","phase=control result=${if(controlResult<0)"usb_error" else "completed"} $transfer expected=1 mode=${requestedMode.index} attempt=$transitionsTried timeoutMs=$waitLimitMs elapsedMs=${SystemClock.elapsedRealtime()-transitionStarted}")
+       if(afterTrust)usbCapabilityEvidence?.record("trusted_mode","result=control_complete mode=4 $transfer observationMs=$waitLimitMs")
+       if(waitLimitMs==0L){
+        if(canFallback)return Pair(phone,config!!)
+        throw IphoneUsbException.Protocol("CarPlay USB mode control returned $controlResult")
+       }
        val waitStarted=SystemClock.elapsedRealtime()
-       val deadline=waitStarted+REENUMERATION_WAIT_MS
+       val deadline=waitStarted+waitLimitMs
        var sawDetach=false
+       var sawReplacementOrDetach=false
        var settledDeviceProbeDone=false
        var lastCandidate:UsbDevice?=null
        var lastCandidateConfig:LegacyConfiguration?=null
@@ -718,50 +778,113 @@ class WiredService:Service() {
         val next=transitionCandidate(lastCandidate?:phone)
         if(next==null) {
          sawDetach=true
+         sawReplacementOrDetach=true
          Thread.sleep(50)
          continue
         }
         val changedEnumeration=!UsbAttachActivity.sameDevice(phone,next)||sawDetach
+        sawReplacementOrDetach=sawReplacementOrDetach||changedEnumeration
         val elapsed=SystemClock.elapsedRealtime()-waitStarted
         val probeAfterSettle=!changedEnumeration&&!settledDeviceProbeDone&&elapsed>=SAME_ENUMERATION_PROBE_MS
+        if(uncertain&&!changedEnumeration&&!settledDeviceProbeDone&&!probeAfterSettle){
+         Thread.sleep(50)
+         continue
+        }
         if(!UsbAttachActivity.sameDevice(lastCandidate,next)||sawDetach||probeAfterSettle) {
-         val inspectedConfig=readCarPlayConfiguration(next,expectedPeerKey)
+         val probeDeadline=if(uncertain&&!changedEnumeration)deadline else null
+         val inspectedConfig=readCarPlayConfiguration(next,expectedPeerKey,probeDeadline)
          if(inspectedConfig==null){
           // Android can publish the new enumeration just before its USB node opens.
           Thread.sleep(100)
           continue
          }
-         val (inspected,nextConfig)=inspectedConfig
+         val (inspected,candidateConfig)=inspectedConfig
+         val nextConfig=if(requestedMode==WiredUsbMode.CDC_NCM)
+             candidateConfig?.takeIf{
+              NcmFunctionDiscovery.find(it)!=null &&
+                  IphoneCarPlayConfiguration.usbMuxInterface(it)?.let(IphoneCarPlayConfiguration::usbMuxEndpoints)!=null
+             }
+         else candidateConfig
          if(probeAfterSettle)settledDeviceProbeDone=true
          sawDetach=false
          lastCandidate=inspected
          lastCandidateConfig=nextConfig
          val nextCarPlayMode=nextConfig?.let{IphoneCarPlayConfiguration.isCarPlayMode(it)}==true
-         log("USB_MODE","reenumerated=$changedEnumeration device=${next.deviceName} config=${nextConfig?.id?:"none"} appleEthernet=$nextCarPlayMode elapsedMs=$elapsed")
-         if(nextConfig!=null&&nextCarPlayMode)return Pair(inspected,nextConfig)
-         if(nextConfig!=null&&changedEnumeration) {
-          log("USB_MODE","new enumeration did not expose Apple Ethernet; using fallback after one mode request")
+         log("USB_MODE","phase=descriptor_probe result=${if(changedEnumeration)"new_enumeration" else "original_enumeration"} configuration=${nextConfig?.id?:"none"} mode=${requestedMode.index} wiredAvailable=$nextCarPlayMode elapsedMs=$elapsed")
+         if(nextConfig!=null&&nextCarPlayMode&&(!uncertain||changedEnumeration||!carPlayMode)){
+          if(afterTrust)usbCapabilityEvidence?.record("trusted_mode","result=carplay_configuration configuration=${nextConfig.id}")
+          return Pair(inspected,nextConfig)
+         }
+         if(nextConfig!=null&&(requestedMode==WiredUsbMode.CDC_NCM||changedEnumeration&&!allowLegacyNcm)) {
+          log("USB_MODE","phase=descriptor_probe result=verified_ncm_configuration mode=${requestedMode.index} configuration=${nextConfig.id}")
           return Pair(inspected,nextConfig)
          }
         }
         Thread.sleep(50)
        }
+       check()
        val stillPresent=transitionCandidate(lastCandidate?:phone)
+       runCatching{usbCapabilityEvidence?.deviceSnapshot("observation_end",stillPresent,
+           stillPresent!=null&&usb.hasPermission(stillPresent))}
+       val lateProbeDeadline=if(UsbAttachActivity.sameDevice(phone,stillPresent))
+           SystemClock.elapsedRealtime()+1_500L else null
+       if(afterTrust){
+        // A cached descriptor at the start of a window doesn't prove how it ended.
+        val samePhone=!sawReplacementOrDetach&&UsbAttachActivity.sameDevice(phone,stillPresent)
+        val finalProbe=stillPresent?.let{
+         readCarPlayConfiguration(it,expectedPeerKey,lateProbeDeadline)
+        }
+        val finalConfig=finalProbe?.second
+        val fullMode=finalConfig?.let(IphoneCarPlayConfiguration::isCarPlayMode)==true
+        trustedModeStallVerified=controlResult==WiredHostCompatibility.USB_STALL&&samePhone&&
+            finalConfig!=null&&finalConfig.id==config?.id&&!fullMode
+        usbCapabilityEvidence?.record("trusted_mode",
+            "result=observation_complete stallConfirmed=$trustedModeStallVerified stableEnumeration=$samePhone "+
+                "finalDescriptors=${finalProbe!=null} configuration=${finalConfig?.id?:0} wiredAvailable=$fullMode")
+        if(finalProbe!=null&&finalConfig!=null)return Pair(finalProbe.first,finalConfig)
+        // Do not reuse stale descriptors or declare a refusal after losing the device.
+        throw IphoneUsbException.DeviceUnavailable("无法确认信任后 USB 模式切换结果")
+       }
+       if(allowLegacyNcm&&stillPresent!=null&&requestedMode==WiredUsbMode.CARPLAY){
+        val finalProbe=readCarPlayConfiguration(stillPresent,expectedPeerKey,lateProbeDeadline)
+        val finalConfig=finalProbe?.second
+        if(finalProbe!=null&&finalConfig!=null)return Pair(finalProbe.first,finalConfig)
+       }
        if(lastCandidate!=null&&lastCandidateConfig!=null&&UsbAttachActivity.sameDevice(lastCandidate,stillPresent)) {
         log("USB_MODE","no mode re-enumeration within wait limit; falling back to available config=${lastCandidateConfig.id}")
         return Pair(lastCandidate,lastCandidateConfig)
        }
-       if(config!=null&&UsbAttachActivity.sameDevice(phone,stillPresent)) {
+       if(config!=null&&lastCandidate==null&&UsbAttachActivity.sameDevice(phone,stillPresent)) {
         log("USB_MODE","transition wait ended without replacement descriptors; reusing config=${config.id}")
         return Pair(phone,config)
        }
-       if(transitionsTried<maxTransitions&&stillPresent!=null) {
+       if(uncertain) {
+        val originalStillAuthorized=stillPresent!=null&&UsbAttachActivity.sameDevice(phone,stillPresent)&&usb.hasPermission(stillPresent)
+        if(WiredUsbModeRecovery.retryUncertain(transitionsTried,maxTransitions,originalStillAuthorized,
+            settledDeviceProbeDone&&lastCandidateConfig==null,sawReplacementOrDetach)){
+         val previousMode=requestedMode
+         requestedMode=WiredUsbModeRecovery.modeAfterUncertainResult(previousMode,controlResult,allowLegacyNcm)
+         val result=if(requestedMode!=previousMode)"try_legacy_ncm" else "retry_original"
+         log("USB_MODE","phase=reenumeration result=$result mode=${requestedMode.index} attempt=$transitionsTried waitedMs=${SystemClock.elapsedRealtime()-waitStarted}")
+         continue
+        }
+       }else if(transitionsTried<maxTransitions&&stillPresent!=null) {
         val (inspected,nextConfig)=readCarPlayConfiguration(stillPresent,expectedPeerKey)
          ?:throw IOException("Cannot open iPhone USB after the CarPlay-mode transition")
         phone=inspected
         config=nextConfig
         log("USB_MODE","retrying bounded transition count=$transitionsTried")
         continue
+       }
+       log("USB_MODE","phase=reenumeration result=no_usable_configuration mode=${requestedMode.index} attempt=$transitionsTried observed=${if(sawReplacementOrDetach)"replacement_or_detach" else "original_only"} elapsedMs=${SystemClock.elapsedRealtime()-waitStarted}")
+       if(allowLegacyNcm&&requestedMode==WiredUsbMode.CDC_NCM&&carPlayModeStalled&&
+           controlResult==WiredHostCompatibility.USB_STALL&&!sawReplacementOrDetach&&
+           UsbAttachActivity.sameDevice(phone,stillPresent)&&stillPresent!=null&&usb.hasPermission(stillPresent)){
+        val endProbe=readCarPlayConfiguration(stillPresent,expectedPeerKey,SystemClock.elapsedRealtime()+1_500L)
+        if(endProbe!=null&&endProbe.second==null){
+         usbCapabilityEvidence?.record("compat_verdict",
+             "result=no_host_transport_observed mode4=stall mode3=stall stableEnumeration=true")
+        }
        }
        throw IOException("iPhone did not expose USBMUX+NCM after CarPlay-mode transition waitMs=${SystemClock.elapsedRealtime()-waitStarted}")
       }finally{usbReenumerationExpected=false}
@@ -771,7 +894,7 @@ class WiredService:Service() {
  }
 
  private fun openCarKit(
-  store:IdentityStore, mux:Iap2UsbMuxHost, usbSession:Iap2UsbSession
+  store:IdentityStore, mux:Iap2UsbMuxHost, usbSession:Iap2UsbSession, useServiceLabel:Boolean
  ):BlockingDuplexByteStream {
   val label="DiPlay API17"
   val pairing=LockdownPairingClient(mux,onDiagnostic={log("LOCKDOWN",it)})
@@ -799,7 +922,12 @@ class WiredService:Service() {
   }
   log("LOCKDOWN_PAIRING","stage=identity result=$source")
   note("PAIRING",if(cached!=null)"正在使用已保存的 iPhone 配对信息" else "首次配对，请保持 iPhone 解锁并确认信任")
-  val client=LockdownCarKitClient(mux)
+  usbCapabilityEvidence?.record("pairing","result=credential_selected source=$source")
+  val client=LockdownCarKitClient(
+   mux,onDiagnostic={step->usbCapabilityEvidence?.record("carkit",step.replace("phase=","step="))},
+   compatibilityProbe=usbCapabilityEvidence!=null,
+   useServiceLabel=useServiceLabel,
+  )
   if(cached!=null){
    phase("carkit_tls");check()
    try{
@@ -815,11 +943,14 @@ class WiredService:Service() {
     val rejectedScope=if(usbRecord!=null)usbKey else if(scopedRecord!=null)publicScope else null
     if(rejectedScope!=null)store.clearPair(rejectedScope)
     log("LOCKDOWN_PAIRING","stage=carkit_tls result=credential_rejected errorType=${e.javaClass.simpleName}")
+    usbCapabilityEvidence?.record("pairing","result=cached_pairing_rejected")
     note("PAIRING_RETRY","此 iPhone 的配对已失效，请重新确认信任")
    }
   }
   phase("lockdown_pairing")
+  usbCapabilityEvidence?.record("pairing","result=pair_request")
   val record=pairing.pair(label,store.hostId,store.buid,90000,isCancelled={closed}).pairRecord
+  usbCapabilityEvidence?.record("pairing","result=pair_accepted")
   check()
   val newScope=usbKey?:WiredPairingPolicy.publicKey(record.devicePublicKeyPem)
   try{store.savePair(newScope,record)}catch(e:Exception){
@@ -829,35 +960,132 @@ class WiredService:Service() {
   return client.open(record,label)
  }
 
- private fun connect(){
-  phase("usb_discovery")
-  val discovered=selectPhone();selectedUsbDevice=discovered;UsbPresenceLog.recordTransition(this,"selected",discovered);UsbPresenceLog.capture(this,"selected_phone");phase("usb_permission");val d=authorize(discovered);check();phase("descriptors")
-  val initial=usb.openDevice(d)?:throw IOException("无法打开iPhone USB")
-  val (configs,initialPeerKey)=try{
-   val peerKey=runCatching{WiredPairingPolicy.usbKey(LegacyUsb.boundedSerial(initial))}.getOrNull()
-   Pair(LegacyUsb.read(d,initial),peerKey)
-  }finally{initial.close()}
-  log("DESCRIPTORS",configs.joinToString { "config=${it.id}:"+IphoneCarPlayConfiguration.describe(it) })
-  val selected=selectCarPlayConfiguration(d,initialPeerKey)
-  val phone=selected.first
-  phase("configuration_takeover");check();val config=selected.second
+ private data class UsbControl(val lease:UsbConfigurationLease,val session:Iap2UsbSession)
+ private data class UsbNetwork(val ncm:NcmUsbBridge,val network:UserlandNcmNetwork,val macText:String)
+ private data class WiredTransport(
+  val phone:UsbDevice,val configuration:LegacyConfiguration,val network:UsbNetwork,
+  val carkit:BlockingDuplexByteStream,val store:IdentityStore,
+ )
+
+ private fun openUsbControl(phone:UsbDevice,config:LegacyConfiguration):UsbControl {
+  phase("configuration_takeover");check()
+  usbCapabilityEvidence?.record("selected_configuration","config=${config.id} descriptor=${IphoneCarPlayConfiguration.modeDescriptor(config)}")
   note("USB_TAKEOVER","正在检查iPhone USB占用并选择CarPlay配置")
   val leaseConnection=usb.openDevice(phone)?:throw IOException("无法打开USB配置连接")
-  val lease=try{UsbConfigurationLease(leaseConnection,LegacyUsb.configurations(phone),config.id,onDiagnostic={log("USB_NATIVE",it)})}catch(e:Throwable){leaseConnection.close();throw e};own(lease,"usb_configuration");lease.prepare();check();phase("usbmux_open")
+  val lease=try{UsbConfigurationLease(leaseConnection,LegacyUsb.configurations(phone),config.id,onDiagnostic={log("USB_NATIVE",it)})}catch(e:Throwable){leaseConnection.close();throw e};own(lease,"usb_configuration");lease.prepare();check()
+  usbCapabilityEvidence?.record("configured","result=active configuration=${config.id}")
+  phase("usbmux_open")
   var us:Iap2UsbSession?=null
   host.openIap2UsbSessionAsync(phone,Executor{it.run()}){when(it){is IphoneUsbHost.Iap2SessionResult.Connected->us=it.session;is IphoneUsbHost.Iap2SessionResult.Failed->throw it.error}}
   val usbSession=us?:throw IOException("USBMUX打开失败");own(usbSession,"usbmux_usb")
+  return UsbControl(lease,usbSession)
+ }
+
+ private fun openUsbNetwork(phone:UsbDevice,config:LegacyConfiguration):UsbNetwork {
   phase("ncm_open");val fn=NcmFunctionDiscovery.find(config)?:throw IOException("NCM功能缺失")
   val nc=usb.openDevice(phone)?:throw IOException("NCM USB打开失败")
    val ncm=try{NcmUsbBridge.open(nc,fn,profile=usbProfile,probe=usbBatchId.isNotEmpty(),onDiagnostic=::logNcm)}catch(e:Throwable){nc.close();throw e};own(ncm,"ncm_usb");startupNcm=ncm;ncm.startEarlyReceive();selectedUsbDevice=phone;usbLinked=true
-  phase("userland_ipv6_stack");log("NETWORK_BACKEND","backend=lwip_userland_ncm vpnUsed=false ipv4=false ipv6=true tcp=true udp=true mtu=1500 hostMacAvailable=${ncm.hostMac!=null}");val nativeReadyBeforeUse=ConnectionPrewarm.nativeReady();val nativeCrashFile=java.io.File(filesDir,"native-crash.txt");val nativeCapture=NativeIpStack.installCrashCapture(nativeCrashFile.absolutePath);NativeIpStack.setCrashStage("lwip_create_before");log("CONNECTION_PREWARM","at=native_before_create readyBeforeUse=$nativeReadyBeforeUse nativeStatus=${ConnectionPrewarm.nativePrewarmStatus()}");log("USERLAND_NETWORK","native crash capture armed=$nativeCapture")
+  phase("userland_ipv6_stack");log("NETWORK_BACKEND","backend=lwip_userland_ncm vpnUsed=false ipv4=false ipv6=true tcp=true udp=true mtu=1500 hostMacAvailable=${ncm.hostMac!=null}");val nativeReadyBeforeUse=ConnectionPrewarm.nativeReady();val nativeCapture=CrashEvidence.armNativeCapture(this);NativeIpStack.setCrashStage("lwip_create_before");log("CONNECTION_PREWARM","at=native_before_create readyBeforeUse=$nativeReadyBeforeUse nativeStatus=${ConnectionPrewarm.nativePrewarmStatus()}");log("USERLAND_NETWORK","native crash capture armed=$nativeCapture")
   val mac=ncm.hostMac?:byteArrayOf(2,0,0,0,0,17);val macText=mac.joinToString(":"){"%02x".format(it.toInt() and 255)}
   val network=UserlandNcmNetwork(ncm,mac,{line->log(if(line.startsWith("NCM_OUT "))"NCM_WRITE_TIMING" else "USERLAND_NETWORK",line)},trackedTcpSynPort=AIRPLAY_CONTROL_PORT){fail(it,"userland_network")};own(network,"lwip_userland_network");val nativeStackStartAt=SystemClock.elapsedRealtime();var nativeStackStartResult="ready";try{network.start()}catch(error:Throwable){nativeStackStartResult="failed_${error.javaClass.simpleName.take(40)}";throw error}finally{log("CONNECTION_PREWARM","at=native_start_complete readyBeforeUse=$nativeReadyBeforeUse networkStartDurationMs=${SystemClock.elapsedRealtime()-nativeStackStartAt} result=$nativeStackStartResult")};if(usbProfile==UsbStartupProfile.DEFAULT)network.startNeighborWarmup();userlandNetwork=network
-  phase("usbmux_handshake");val mux=Iap2UsbMuxHost.open(usbSession,onDiagnostic={line->log(if(line.startsWith("USBMUX_OUT "))"USBMUX_WRITE_TIMING" else "MUX",line)});own(mux,"usbmux_host")
-  phase("lockdown_pairing")
-  val identityReadyBeforeUse=ConnectionPrewarm.identityReady();val identityCallAt=SystemClock.elapsedRealtime();val store=ConnectionPrewarm.identityStore(this)
-  log("CONNECTION_PREWARM","at=identity_use readyBeforeUse=$identityReadyBeforeUse waitMs=${SystemClock.elapsedRealtime()-identityCallAt}")
-  val carkit=openCarKit(store,mux,usbSession);own(carkit,"carkit")
+  return UsbNetwork(ncm,network,macText)
+ }
+
+ private fun releaseForUsbReprobe(mux:Iap2UsbMuxHost,control:UsbControl) {
+  // Shutdown snapshots the same handles, then waits here on its background release worker.
+  synchronized(usbReprobeReleaseLock){
+   check()
+   for(resource in listOf(mux,control.session,control.lease)){
+    val owned=synchronized(resourceLock){
+     if(handles.remove(resource)){resourceNames.remove(resource);true}else false
+    }
+    if(owned)resource.close()
+   }
+   check()
+  }
+ }
+
+ private fun openWiredTransport(
+  initial:Pair<UsbDevice,LegacyConfiguration>,peerKey:String?
+ ):WiredTransport {
+  val evidence=usbCapabilityEvidence
+  var selected=initial
+  var retried=false
+  var firstServiceError:String?=null
+  while(true){
+   val (phone,config)=selected
+   val fullMode=IphoneCarPlayConfiguration.isCarPlayMode(config)
+   val ncmBeforeLockdown=evidence==null||retried
+   evidence?.record("compat_path",
+       "attempt=${if(retried)2 else 1} configuration=${config.id} fullMode=$fullMode ncmBeforeLockdown=$ncmBeforeLockdown")
+   val control=openUsbControl(phone,config)
+   val earlyNetwork=if(ncmBeforeLockdown)openUsbNetwork(phone,config) else null
+   phase("usbmux_handshake")
+   val mux=Iap2UsbMuxHost.open(control.session,onDiagnostic={line->log(if(line.startsWith("USBMUX_OUT "))"USBMUX_WRITE_TIMING" else "MUX",line)})
+   own(mux,"usbmux_host")
+   phase("lockdown_pairing")
+    val identityReadyBeforeUse=ConnectionPrewarm.identityReady();val identityCallAt=SystemClock.elapsedRealtime();val store=ConnectionPrewarm.identityStore(this)
+    log("CONNECTION_PREWARM","at=identity_use readyBeforeUse=$identityReadyBeforeUse waitMs=${SystemClock.elapsedRealtime()-identityCallAt}")
+   val carkit=try{
+    openCarKit(store,mux,control.session,useServiceLabel=!retried||fullMode)
+   }catch(error:LockdownServiceRejected){
+    check()
+    if(evidence==null)throw error
+    if(error.code!="InvalidService"&&error.code!="NotSupported"){
+     evidence.record("compat_verdict","result=service_error configuration=${config.id} lockdownError=${error.code}")
+     if(error.code=="PasswordProtected"||error.code=="DeviceLocked"){
+      throw IOException("iPhone 要求解锁后才能启动 CarPlay，请在测试期间保持手机解锁",error)
+     }
+     throw error
+    }
+    if(retried){
+     if(firstServiceError=="InvalidService"&&error.code=="InvalidService"&&
+         WiredHostCompatibility.confirmedRefusal(trustedModeStallVerified,fullMode,initial.second.id,config.id)){
+      evidence.record("compat_verdict","result=host_mode_unavailable_here configuration=${config.id} "+
+          "service=InvalidService confirmations=2 mode4=stall_after_trust")
+      throw IphoneUsbException.Protocol("已验证本次 USB 连接：iPhone 拒绝进入完整 CarPlay 模式，当前配置未开放 CarKit 服务")
+     }
+     evidence.record("compat_verdict","result=service_refused configuration=${config.id} fullMode=$fullMode "+
+         "firstError=$firstServiceError secondError=${error.code}")
+     throw error
+    }
+    firstServiceError=error.code
+    evidence.record("compat_path","attempt=1 result=service_refused lockdownError=${error.code} "+
+        "next=${if(fullMode)"start_ncm_first" else "mode4_after_trust"}")
+    // Close only our own interfaces, in reverse acquisition order, before changing USB mode.
+    releaseForUsbReprobe(mux,control)
+    val stillPresent=currentAppleDevice(phone)?:throw IphoneUsbException.DeviceUnavailable("iPhone USB 已断开")
+    note("REENUMERATION","iPhone 已信任，正在复核有线 CarPlay 能力")
+    selected=if(fullMode) Pair(stillPresent,config) else selectCarPlayConfiguration(stillPresent,peerKey,afterTrust=true)
+    retried=true
+    continue
+   }
+   own(carkit,"carkit")
+   evidence?.record("compat_path","attempt=${if(retried)2 else 1} result=carkit_open configuration=${config.id}")
+   val network=earlyNetwork?:openUsbNetwork(phone,config)
+   return WiredTransport(phone,config,network,carkit,store)
+  }
+ }
+
+ private fun connect(){
+  if(UsbCapabilityEvidence.enabled()){
+   usbCapabilityEvidence=UsbCapabilityEvidence(this,connectionId)
+   runCatching{usbCapabilityEvidence?.controllerInventory()}
+  }
+  phase("usb_discovery")
+  val discovered=selectPhone();selectedUsbDevice=discovered;UsbPresenceLog.recordTransition(this,"selected",discovered);UsbPresenceLog.capture(this,"selected_phone");phase("usb_permission");val d=authorize(discovered);check();phase("descriptors")
+  runCatching{usbCapabilityEvidence?.deviceSnapshot("authorized",d,true)}
+  val initial=usb.openDevice(d)?:throw IOException("无法打开iPhone USB")
+  val (configs,initialPeerKey)=try{
+   val peerKey=runCatching{WiredPairingPolicy.usbKey(LegacyUsb.boundedSerial(initial))}.getOrNull()
+   Pair(LegacyUsb.read(d,initial,
+       observe=usbCapabilityEvidence?.descriptors("initial_descriptors",usbEnumeration(d))),peerKey)
+  }finally{initial.close()}
+  log("DESCRIPTORS",configs.joinToString { "config=${it.id}:"+IphoneCarPlayConfiguration.describe(it) })
+  reportUsbModeDescriptors("initial_descriptors",configs)
+  val selection=selectCarPlayConfiguration(d,initialPeerKey)
+  val (phone,config,networkLink,carkit,store)=openWiredTransport(selection,initialPeerKey)
+  val (ncm,network,macText)=networkLink
   phase("iap2_setup");note("CARKIT","iPhone CarKit通道已打开，正在建立协议会话")
   val csm=Iap2Session.open(carkit,traceContext="api17",onTrace={log("IAP2",it)});own(csm,"iap2")
   phase("mfi_identity");val auth=VerifiedMfiCache.get(this){log("MFI","challenge signed bytes=$it")}
@@ -1044,12 +1272,15 @@ class WiredService:Service() {
    try{
     release("listener"){server?.close()}
     for(s in sessions)release("airplay"){s.close()};sessions.clear()
+   synchronized(usbReprobeReleaseLock){
     for(h in owned.reversed())release(resourceNames[h]?:h.javaClass.simpleName){h.close()}
+   }
     pendingVideoUsbSample.getAndSet(null)?.let{log("NCM",it)}
     LegacyUsb.clear()
    }finally{
-    pending.set(false);cleanupCount.decrementAndGet();note("STOPPED",lastFailure?.let{"连接已释放：$it"}?:"连接已停止")
-    CrashEvidence.end(this@WiredService,connectionId,"cleanup_complete",SystemClock.elapsedRealtime()-bornAt);Handler(Looper.getMainLooper()).post{stopForeground(true);stopSelf()}
+    pending.set(false);CrashEvidence.end(this@WiredService,connectionId,"cleanup_complete",SystemClock.elapsedRealtime()-bornAt)
+    cleanupCount.decrementAndGet();note("STOPPED",lastFailure?.let{"连接已释放：$it"}?:"连接已停止")
+    Handler(Looper.getMainLooper()).post{stopForeground(true);stopSelf()}
    }
   },"legacy-release").start()
  }

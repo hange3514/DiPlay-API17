@@ -1,5 +1,7 @@
 # DiPlay API 17 · 有线和无线 CarPlay
 
+**当前源码是有线 0.44.82 AC822X 兼容性测试版。** [速派适配记录与构建说明](docs/RELEASE_0.44.82_AC822X_TEST.md)
+
 基于 [DiPlay](https://github.com/shihabal3amri/DiPlay) 的 Android 4.2.2（API 17）车机移植，兼顾开机自动连接、原车音频和方向盘按键。项目代码按 GPL-3.0 发布。
 
 ## 正式版下载

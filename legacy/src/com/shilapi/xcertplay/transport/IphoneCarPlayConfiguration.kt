@@ -44,6 +44,10 @@ object IphoneCarPlayConfiguration {
     fun isCarPlayMode(configuration: UsbConfiguration): Boolean =
         usbMuxInterface(configuration) != null && hasCdcNcm(configuration) && hasAppleEthernet(configuration)
 
+    fun modeDescriptor(configuration: UsbConfiguration): String =
+        "mux-${usbMuxInterface(configuration) != null}." +
+            "ncm-${hasCdcNcm(configuration)}.ethernet-${hasAppleEthernet(configuration)}"
+
     fun describe(configuration: UsbConfiguration): String =
         (0 until configuration.interfaceCount).joinToString(",") { index ->
             val usbInterface = configuration.getInterface(index)

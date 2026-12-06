@@ -5,6 +5,42 @@
 #include <jni.h>
 extern int ioctl(int fd, unsigned long request, ...);
 extern int *__errno(void);
+
+static int iphone_mode_control(int fd, unsigned char request, unsigned short index,
+                               unsigned char *reply, unsigned short length, int timeout) {
+    if (fd < 0 || timeout < 1 || timeout > 1000) return -22;
+    struct {
+        unsigned char request_type, request;
+        unsigned short value, index, length;
+        unsigned int timeout_ms;
+        void *data;
+    } control = {0xc0, request, 0, index, length, (unsigned int)timeout, reply};
+    _Static_assert(sizeof(control) == 16, "USBDEVFS_CONTROL expects the ARM32 ABI");
+    int result = ioctl(fd, 0xc0105500UL, &control);
+    return result < 0 ? -*__errno() : result;
+}
+
+JNIEXPORT jint JNICALL Java_local_headunit_diplay_NativeUsb_requestCarPlayMode(
+        JNIEnv *env, jclass cls, jint fd, jint mode, jint timeout) {
+    (void)env;
+    (void)cls;
+    if (mode != 4 && mode != 3) return -22;
+    unsigned char reply = 0;
+    return iphone_mode_control(fd, 0x52, (unsigned short)mode, &reply, 1, timeout);
+}
+
+JNIEXPORT jint JNICALL Java_local_headunit_diplay_NativeUsb_readIphoneModeStatus(
+        JNIEnv *env, jclass cls, jint fd, jbyteArray output, jint timeout) {
+    (void)cls;
+    unsigned char reply[4] = {0};
+    if (!output || (*env)->GetArrayLength(env, output) != 4) return -22;
+    int result = iphone_mode_control(fd, 0x45, 0, reply, 4, timeout);
+    if (result > 0 && result <= 4) {
+        (*env)->SetByteArrayRegion(env, output, 0, result, (jbyte *)reply);
+    }
+    return result;
+}
+
 __attribute__((visibility("default"))) int Java_local_headunit_diplay_NativeUsb_configure(void *env, void *cls, int fd, int value) {
     (void)env; (void)cls;
     if(value<1 || value>255) return -22;

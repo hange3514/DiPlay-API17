@@ -36,6 +36,38 @@ class AutoConnectPolicyTest {
  @Test fun activeReenumerationDoesNotRearmPause(){val p=AutoConnectPolicy();p.poll(0,true,true);p.pause();p.poll(1000,false,true);p.poll(10000,false,true);assertFalse(p.poll(10001,true,true));assertFalse(p.poll(20000,true,false));assertFalse(p.poll(60000,true,false))}
  @Test fun persistentCrashPauseSurvivesShortUnplugAndReattach(){val p=AutoConnectPolicy();assertFalse(p.poll(0,true,false,true,true));assertFalse(p.poll(1000,false,false,true,true));assertFalse(p.poll(3500,false,false,true,true));assertTrue(p.isPaused());assertFalse(p.poll(4000,true,false,true,true));assertFalse(p.poll(5000,true,false,true,true));assertTrue(p.isPaused());p.manualResume();assertTrue(p.poll(5100,true,false,true,false));assertFalse(p.poll(5900,true,false,true,false))}
  @Test fun persistentPauseClearsOnlyAfterGuardIsRemoved(){val p=AutoConnectPolicy();assertFalse(p.poll(0,true,false,true,true));assertFalse(p.poll(1000,false,false,true,true));assertFalse(p.poll(7000,false,false,true,false));assertFalse(p.isPaused());assertFalse(p.poll(7100,true,false,true,false));assertTrue(p.poll(7900,true,false,true,false))}
+ @Test fun watcherPollsPreserveStopWhileTheSamePhoneStaysAttached(){
+  val policy=AutoConnectPolicy()
+  assertFalse(policy.poll(0,true,false))
+  assertTrue(policy.poll(800,true,false))
+  policy.pause()
+  // A boot broadcast or activity reopen only starts or schedules the existing watcher.
+  assertFalse(policy.poll(1500,true,false))
+  assertFalse(policy.poll(9000,true,false))
+  assertTrue(policy.isPaused())
+  policy.manualResume()
+  assertTrue(policy.poll(9001,true,false))
+ }
+ @Test fun failedEnumerationBreaksTheUnplugObservation(){
+  val policy=AutoConnectPolicy()
+  assertFalse(policy.poll(0,true,false))
+  policy.pause()
+  assertFalse(policy.poll(1000,false,false))
+  policy.usbEnumerationFailed()
+  assertFalse(policy.poll(7500,false,false))
+  assertTrue(policy.isPaused())
+  assertFalse(policy.poll(8000,true,false))
+  assertTrue(policy.isPaused())
+  assertFalse(policy.poll(9000,false,false))
+  assertFalse(policy.poll(11000,false,false))
+  assertFalse(policy.isPaused())
+ }
+ @Test fun recoveryDistinguishesKernelBootFromARepeatedAndroidBroadcast(){
+  assertEquals("same",CrashEvidence.compareKernelBoot("boot-a","boot-a",179205000L,179268011L))
+  assertEquals("different",CrashEvidence.compareKernelBoot("boot-a","boot-b",100L,200L))
+  assertEquals("different",CrashEvidence.compareKernelBoot("","",200L,100L))
+  assertEquals("unknown",CrashEvidence.compareKernelBoot("","",100L,200L))
+ }
  @Test fun manualResumeOverridesPause(){val p=AutoConnectPolicy();p.poll(0,true,false);p.pause();p.manualResume();assertTrue(p.poll(800,true,false))}
  @Test fun abandonedLaunchIsNotAnImmediateLoop(){val p=AutoConnectPolicy();p.poll(0,true,false);assertTrue(p.poll(800,true,false));assertFalse(p.poll(120800,true,false));assertFalse(p.poll(123799,true,false));assertTrue(p.poll(123800,true,false))}
  @Test fun shortLivedVideoSessionDoesNotResetRetryBackoff(){val p=AutoConnectPolicy();p.poll(0,true,false);assertTrue(p.poll(800,true,false));p.poll(900,true,true);p.ready(1000);assertFalse(p.poll(10000,true,true));assertFalse(p.poll(45000,true,false));assertFalse(p.poll(47999,true,false));assertTrue(p.poll(48000,true,false))}

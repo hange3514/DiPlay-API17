@@ -88,7 +88,7 @@ class IphoneUsbHost(
 
     sealed class TransitionResult {
         /** The connection was closed; wait for a new matching attached device before continuing. */
-        data object ReenumerationRequested : TransitionResult()
+        data class ControlCompleted(val result: Int, val probe: ModeStatus?) : TransitionResult()
 
         data class Failed(val error: IphoneUsbException) : TransitionResult()
     }
@@ -131,6 +131,8 @@ class IphoneUsbHost(
         return device.takeIf { matcher.matches(it.vendorId, it.productId) }
     }
 
+    data class ModeStatus(val result: Int, val response: String?, val deviceRelease: Int?)
+
     /** Register once for this host instance and close the returned handle to unregister it. */
     fun registerPermissionReceiver(onResult: (PermissionResult) -> Unit): Closeable =
         registerReceiver(IntentFilter(permissionAction)) { parsePermissionResult(it)?.let(onResult) }
@@ -145,29 +147,35 @@ class IphoneUsbHost(
      * Sends the LIVI-evidenced vendor request then closes the connection before re-enumeration.
      * The callback is invoked from [executor].
      */
-    fun requestCarPlayReenumerationAsync(
+    internal fun requestCarPlayReenumerationAsync(
         device: UsbDevice,
+        mode: WiredUsbMode,
+        readStatus: Boolean,
         executor: Executor,
         callback: (TransitionResult) -> Unit,
     ) {
         executor.execute {
             callback(runTransition(device) { connection ->
-                val response = ByteArray(VENDOR_RESPONSE_LENGTH)
-                val transferred = connection.controlTransfer(
-                    USB_VENDOR_DEVICE_IN,
-                    CARPLAY_CONFIGURATION_REQUEST,
-                    0,
-                    CARPLAY_CONFIGURATION_INDEX,
-                    response,
-                    response.size,
-                    CONTROL_TRANSFER_TIMEOUT_MILLIS,
-                )
-                if (transferred != response.size) {
-                    throw IphoneUsbException.Protocol(
-                        "CarPlay configuration request transferred $transferred of ${response.size} bytes",
+                if (Thread.currentThread().isInterrupted) throw InterruptedException("USB mode request cancelled")
+                val probe = if (readStatus) {
+                    val response = ByteArray(4)
+                    val result = local.headunit.diplay.NativeUsb.readIphoneModeStatus(
+                        connection.fileDescriptor, response, MODE_STATUS_TIMEOUT_MILLIS,
                     )
-                }
-                TransitionResult.ReenumerationRequested
+                    val raw = connection.rawDescriptors
+                    val release = if (raw != null && raw.size >= 14 && raw[1].toInt() == 1)
+                        (raw[12].toInt() and 255) or ((raw[13].toInt() and 255) shl 8)
+                    else null
+                    val status = if (result in 1..response.size)
+                        (0 until result).joinToString(".") { (response[it].toInt() and 255).toString() }
+                    else null
+                    ModeStatus(result, status, release)
+                } else null
+                if (Thread.currentThread().isInterrupted) throw InterruptedException("USB mode request cancelled")
+                val result = local.headunit.diplay.NativeUsb.requestCarPlayMode(
+                    connection.fileDescriptor, mode.index, CONTROL_TRANSFER_TIMEOUT_MILLIS,
+                )
+                TransitionResult.ControlCompleted(result, probe)
             })
         }
     }
@@ -313,11 +321,8 @@ class IphoneUsbHost(
 
     companion object {
         private const val EXTRA_PERMISSION_REQUEST_ID = "iphone_usb_permission_request_id"
-        private const val USB_VENDOR_DEVICE_IN = 0xc0
-        private const val CARPLAY_CONFIGURATION_REQUEST = 0x52
-        private const val CARPLAY_CONFIGURATION_INDEX = 0x0004
-        private const val VENDOR_RESPONSE_LENGTH = 1
         private const val CONTROL_TRANSFER_TIMEOUT_MILLIS = 1_000
+        private const val MODE_STATUS_TIMEOUT_MILLIS = 450
     }
 
 }

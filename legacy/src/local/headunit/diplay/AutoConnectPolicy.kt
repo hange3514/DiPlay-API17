@@ -18,6 +18,7 @@ class AutoConnectPolicy {
  fun retryInMs(now:Long)=(nextAttempt-now).coerceAtLeast(0)
  fun launchPending(now:Long)=launchUntil>now
  fun pause(){paused=true;launchUntil=0}
+ fun usbEnumerationFailed(){absentSince=-1}
  fun manualResume(){paused=false;failures=0;nextAttempt=0;launchUntil=0}
  /** A new idle USB enumeration has a first attempt even when retries are disabled. */
  fun deviceReplaced(now:Long){

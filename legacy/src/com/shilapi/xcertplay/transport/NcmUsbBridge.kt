@@ -133,17 +133,15 @@ class NcmUsbBridge internal constructor(
         }
         val block = Ntb16Codec.build(frame, offset, length, sequence)
         val at = System.nanoTime()
-        // This pre-session attempt is the one startup readiness wait for this link,
-        // including the 100 ms fallback when USBDEVFS_SUBMITURB is unsupported.
-        startupWaitBudget.consume()
-        onDiagnostic("ncm startup wait budget consumed by pre-session NDP")
+        // Do not hold the transmit worker behind a long probe when 0x4301 opens
+        // the regular outbound gate. Preserve the normal startup budget on no transfer.
         val transferred = if (UsbStartupProfile.queuedPreSessionWarmup(startupProfile)) {
             val metrics = IntArray(6)
             val queued = NativeUsb.startupWrite(
                 ioDescriptor,
                 outEndpoint.address,
                 block,
-                PRESESSION_NDP_TIMEOUT_MS,
+                WARMUP_WRITE_TIMEOUT_MS,
                 warmupPending,
                 metrics,
             )
@@ -169,6 +167,7 @@ class NcmUsbBridge internal constructor(
             return@synchronized NeighborWarmupWriteResult(transferred, block.size, durationMs)
         }
         if (transferred != block.size) throw failSession("NCM warmup write transferred $transferred of ${block.size} bytes")
+        startupWaitBudget.consume()
         if (!wroteFirstBlock) {
             val notReady = notReadyWriteCalls
             wroteFirstBlock = true
@@ -492,7 +491,6 @@ class NcmUsbBridge internal constructor(
         private const val STATUS_EMPTY_READ_BACKOFF_MILLIS = 10L
         private const val STATUS_ERROR_BACKOFF_MILLIS = 100L
         private const val WARMUP_WRITE_TIMEOUT_MS = 100
-        private const val PRESESSION_NDP_TIMEOUT_MS = 15_000
         private const val MAX_QUEUED_FRAMES = 256
         private const val MAX_QUEUED_BYTES = 1 shl 20
         private const val NANOS_PER_MILLISECOND = 1_000_000L

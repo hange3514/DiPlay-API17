@@ -2,6 +2,8 @@ package local.headunit.diplay;
 /** ioctl on the descriptor already granted by Android's USB authorization dialog. */
 public final class NativeUsb {
  static {System.loadLibrary("diplayusb");}
+ public static native int requestCarPlayMode(int fd,int mode,int timeout);
+ public static native int readIphoneModeStatus(int fd,byte[] output,int timeout);
  public static native int configure(int fd,int configuration);
  public static native int alternate(int fd,int number,int alternate);
  public static native int driver(int fd,int number,byte[] name);

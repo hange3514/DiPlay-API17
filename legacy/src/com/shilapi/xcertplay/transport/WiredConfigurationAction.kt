@@ -34,6 +34,40 @@ internal enum class WiredConfigurationAction(val diagnostic: String) {
     }
 }
 
+internal enum class WiredUsbMode(val index: Int) {
+    CARPLAY(4),
+    CDC_NCM(3),
+}
+
+internal object WiredUsbModeRecovery {
+    private const val USB_STALL = -32 // EPIPE
+    fun modeAfterUncertainResult(
+        requested: WiredUsbMode,
+        controlResult: Int,
+        allowLegacyNcm: Boolean,
+    ): WiredUsbMode =
+        if (allowLegacyNcm && requested == WiredUsbMode.CARPLAY && controlResult == USB_STALL)
+            WiredUsbMode.CDC_NCM
+        else requested
+
+    // A zero-length successful IN transfer can still trigger re-enumeration.
+    fun observationMillis(controlResult: Int, hasFallback: Boolean): Long = when {
+        controlResult in 0..1 -> 10_000L
+        hasFallback -> 0L
+        // I/O, disconnect, stall and timeout may race with the mode change on EP0.
+        controlResult in setOf(-5, -19, -32, -71, -75, -84, -104, -108, -110, -121) -> 2_500L
+        else -> 0L
+    }
+
+    fun retryUncertain(
+        attempt: Int,
+        maximum: Int,
+        sameOriginal: Boolean,
+        settledOriginalInspected: Boolean,
+        sawReplacementOrDetach: Boolean,
+    ): Boolean = attempt < maximum && sameOriginal && settledOriginalInspected && !sawReplacementOrDetach
+}
+
 /** Remembers the last enumeration that received a CarPlay StartSession request. */
 internal object WiredSessionMemory {
     private val lastStartedDevice = java.util.concurrent.atomic.AtomicReference<String?>()

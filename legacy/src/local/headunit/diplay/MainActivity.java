@@ -72,7 +72,7 @@ public class MainActivity extends Activity {
    public void surfaceChanged(SurfaceHolder h,int format,int width,int height){onProjectionSurfaceAvailable(h);}
    public void surfaceDestroyed(SurfaceHolder h){projectionTouch.setEnabled(false);cancelProjectionRedraw();WiredService.detachSurface(MainActivity.this);lifecycle("surface_destroyed");}
   });
-  uiBuilt=true;startupBuilding=false;if(resumed){restoreConnection();refreshVideoBlank();lifecycle("resume");}if(!getIntent().getBooleanExtra("auto_connect",false))AutoUsbService.resume(this);AutoUsbService.start(this);if((getIntent().getBooleanExtra("auto_connect",false)||UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction()))&&AutoUsbService.canConnect(this))connectPending=true;if(connectPending)scheduleConnection(0);
+  uiBuilt=true;startupBuilding=false;if(resumed){restoreConnection();refreshVideoBlank();lifecycle("resume");}AutoUsbService.start(this);if((getIntent().getBooleanExtra("auto_connect",false)||UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction()))&&AutoUsbService.canConnect(this))connectPending=true;if(connectPending)scheduleConnection(0);
 
  }
  private void recordStartup(final String stage){final long elapsed=Math.max(0,SystemClock.elapsedRealtime()-activityStartedAt);try{worker.execute(new Runnable(){public void run(){try{record(MainActivity.this,"APP_STARTUP",new JSONObject().put("stage",stage).put("elapsedMs",elapsed));}catch(Exception ignored){}}});}catch(RuntimeException ignored){}}
@@ -362,7 +362,7 @@ public class MainActivity extends Activity {
 
  final Runnable tryConnection=new Runnable(){public void run(){if(closed||!resumed||!connectPending||permissionPending)return;if(videoCalibration.isActive()){connectPending=false;return;}if(busy||maintenance||UsbAttachActivity.permissionFlowActive()){scheduleConnection(500);return;}if(WiredService.isBusy()){scheduleConnection(500);return;}if(preview==null||!preview.getHolder().getSurface().isValid()){scheduleConnection(100);return;}connectPending=false;requestConnection();}};
  void requestConnection(){if(connecting||permissionPending)return;if(!resumed||!preview.getHolder().getSurface().isValid()){connectPending=true;scheduleConnection(100);return;}if(WiredService.isBusy()){connectPending=true;scheduleConnection(500);return;}if(requestStartedAt==0)requestStartedAt=SystemClock.elapsedRealtime();try{record(this,"NETWORK_BACKEND_SELECTED",new JSONObject().put("backend","lwip_userland_ncm").put("vpnRequired",false).put("ipv4",false).put("ipv6",true).put("tcp",true).put("udp",true).put("uptimeMs",SystemClock.elapsedRealtime()));}catch(Exception ignored){}connectPort();}
- protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);try{record(this,"ACTIVITY_INTENT",new JSONObject().put("action",i.getAction()).put("autoConnect",i.getBooleanExtra("auto_connect",false)).put("connecting",connecting).put("connectPending",connectPending).put("usbPermissionPending",WiredService.awaitingPermission()).put("elapsedMs",SystemClock.elapsedRealtime()));}catch(Exception ignored){}if(videoCalibration.isActive())return;if(!i.getBooleanExtra("auto_connect",false))AutoUsbService.resume(this);if((i.getBooleanExtra("auto_connect",false)||UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(i.getAction()))&&AutoUsbService.canConnect(this)&&!connecting){connectPending=true;scheduleConnection(0);}}
+ protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);try{record(this,"ACTIVITY_INTENT",new JSONObject().put("action",i.getAction()).put("autoConnect",i.getBooleanExtra("auto_connect",false)).put("connecting",connecting).put("connectPending",connectPending).put("usbPermissionPending",WiredService.awaitingPermission()).put("elapsedMs",SystemClock.elapsedRealtime()));}catch(Exception ignored){}if(videoCalibration.isActive())return;if(!i.getBooleanExtra("auto_connect",false))AutoUsbService.start(this);if((i.getBooleanExtra("auto_connect",false)||UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(i.getAction()))&&AutoUsbService.canConnect(this)&&!connecting){connectPending=true;scheduleConnection(0);}}
  protected void onResume(){super.onResume();resumed=true;if(uiBuilt){restoreConnection();refreshVideoBlank();lifecycle("resume");}else recordStartup("activity_resumed_before_content");if(connectPending)scheduleConnection(0);videoCalibration.onResume();}
  protected void onPause(){
   resumed=false;
@@ -547,7 +547,11 @@ public class MainActivity extends Activity {
    if("FAILED".equals(stage)){
     status.setText("连接未完成");
     String origin=intent.getStringExtra("failure_origin");
-    if("video_decoder".equals(origin)||"first_video_watchdog".equals(origin)){
+    if("usb_mode_switch".equals(origin)){
+     connectionId="";
+     status.setText("\u0069\u0050\u0068\u006f\u006e\u0065\u0020\u0055\u0053\u0042\u0020\u6a21\u5f0f\u5207\u6362\u5931\u8d25");
+     showOperation("\u8bf7\u5728\u95ee\u9898\u53cd\u9988\u4e2d\u63d0\u4ea4\u672c\u6b21\u63a5\u8fde\u65e5\u5fd7\u3002");
+    }else if("video_decoder".equals(origin)||"first_video_watchdog".equals(origin)){
      connectionId=""; // Ignore teardown broadcasts for this failed projection.
      showOperation("video_decoder".equals(origin)?"车机画面解码失败，请提交日志。":"已收到投屏数据，等待首帧超时。请提交日志。");
     }else showOperation("请检查 USB 授权和线缆，然后重试或提交日志");

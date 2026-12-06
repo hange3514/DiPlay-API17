@@ -47,4 +47,39 @@ class UsbDescriptorReaderTest {
   try{UsbDescriptorReader.read{_,_->queries++;17};fail("Accepted truncated device header")}catch(_:IllegalStateException){}
   assertEquals(1,queries)
  }
+ @Test fun diagnosticObserverReusesTheCompleteReads(){
+  val captured=ArrayList<Pair<Int,ByteArray>>()
+  var requests=0
+  val configs=UsbDescriptorReader.read({ value,bytes ->
+   requests++
+   if(value==0x100)bytes[17]=1 else configuration(5).copyInto(bytes)
+   bytes.size
+  },{ value,bytes->captured.add(value to bytes.copyOf()) })
+  assertEquals(3,requests)
+  assertEquals(listOf(5),configs.map{it.id})
+  assertEquals(listOf(0x100,0x200),captured.map{it.first})
+  assertArrayEquals(configuration(5),captured.last().second)
+ }
+ @Test fun evidenceKeepsCdcUnionAndMasksVendorPayload(){
+  val common=byteArrayOf(9,2,27,0,1,4,0,0x80.toByte(),50,
+      9,4,0,0,0,2,13,0,0,5,0x24,6,0,1,4,0x41,88,99)
+  val (bytes,skipped)=filterDescriptor(common,false)
+  assertEquals(1,skipped)
+  assertArrayEquals(common.copyOfRange(0,25),bytes.copyOfRange(0,25))
+  assertArrayEquals(byteArrayOf(0,0),bytes.copyOfRange(25,27))
+ }
+
+ @Test fun observerSeesACompleteTransferEvenIfConfigurationParsingRejectsIt(){
+  val seen=ArrayList<Int>()
+  val malformed=configuration(5).also{it[4]=1}
+  try{
+   UsbDescriptorReader.read({value,bytes->
+    if(value==0x100)bytes[17]=1 else malformed.copyInto(bytes)
+    bytes.size
+   },{value,_->seen.add(value)})
+   fail("An invalid config was accepted")
+  }catch(_:IllegalArgumentException){}
+  assertEquals(listOf(0x100,0x200),seen)
+ }
+
 }
